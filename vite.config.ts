@@ -19,10 +19,15 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'pdf-file-icon-48.png',
+          'pdf-file-icon-96.png',
+          'pdf-file-icon-192.png',
+          'pdf-file-icon-256.png',
+          'pdf-file-icon-512.png',
         ],
         manifest: {
           id: '/',
-          name: 'My PDF Toolkit — เครื่องมือแก้ไข PDF',
+          name: 'My PDF Toolkit',
           short_name: 'PDF Toolkit',
           description:
             'ชุดเครื่องมือจัดการ แก้ไข และแปลงไฟล์ PDF ครบวงจร ทำงานแบบ Offline บนเบราว์เซอร์ 100%',
@@ -57,8 +62,38 @@ export default defineConfig(() => {
               accept: {
                 'application/pdf': ['.pdf'],
               },
+              icons: [
+                {
+                  src: '/pdf-file-icon-48.png',
+                  sizes: '48x48',
+                  type: 'image/png',
+                },
+                {
+                  src: '/pdf-file-icon-96.png',
+                  sizes: '96x96',
+                  type: 'image/png',
+                },
+                {
+                  src: '/pdf-file-icon-192.png',
+                  sizes: '192x192',
+                  type: 'image/png',
+                },
+                {
+                  src: '/pdf-file-icon-256.png',
+                  sizes: '256x256',
+                  type: 'image/png',
+                },
+                {
+                  src: '/pdf-file-icon-512.png',
+                  sizes: '512x512',
+                  type: 'image/png',
+                },
+              ],
             },
-          ],
+          ] as unknown as Array<{ action: string; accept: Record<string, string[]> }>,
+          launch_handler: {
+            client_mode: ['focus-existing', 'auto'],
+          },
         },
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
