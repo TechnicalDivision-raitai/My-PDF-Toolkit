@@ -117,6 +117,7 @@ export default defineConfig(() => {
           },
         },
         workbox: {
+          navigateFallbackDenylist: [/^\/api\//],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,mjs,woff,woff2}'],
           globIgnores: ['pdfjs/**'],

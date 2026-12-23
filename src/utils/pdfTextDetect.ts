@@ -1,12 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
-import { GoogleGenAI } from '@google/genai';
 import { PdfJsDoc, loadHtmlImage } from './pdfCore';
-import {
-  GEMINI_OCR_MODEL,
-  GeminiOcrError,
-  extractInteractionText,
-  formatGeminiApiError,
-} from './geminiKeyStorage';
+import { GeminiOcrError } from './geminiKeyStorage';
 
 export type BuiltInFontKey =
   | 'th-sarabun'
@@ -946,160 +940,127 @@ function parseOcrItemsFromText(rawText: string): RawOcrItem[] {
 }
 
 /**
- * Optional AI OCR bounding-box detection for scanned/image-only PDF pages using the user's Gemini API Key.
+ * AI OCR bounding-box detection for scanned/image-only PDF pages via server-side Gemini API.
  */
 export async function detectScannedTextBlocksWithGemini(options: {
-  apiKey: string;
   pagePreviewDataUrl: string;
   pageNumber: number;
   pagePtWidth: number;
   pagePtHeight: number;
 }): Promise<DetectedTextBlock[]> {
-  const { apiKey, pagePreviewDataUrl, pageNumber, pagePtHeight } = options;
-  const trimmed = apiKey.trim();
-  if (!trimmed) {
-    throw new GeminiOcrError('ยังไม่ได้ตั้งค่า Gemini API Key กรุณาตั้งค่าคีย์ก่อนใช้งาน', true);
-  }
-
+  const { pagePreviewDataUrl, pageNumber, pagePtHeight } = options;
   const { mimeType, base64Data } = await prepareOcrImagePayload(pagePreviewDataUrl);
 
-  const prompt =
-    'Read every line or distinct text field in this scanned document page (including Thai text, Thai numerals, Arabic numerals, and English). Return a JSON object with a "blocks" array. Each item must have: "text" (exact string read), "box_2d" ([ymin, xmin, ymax, xmax] normalized from 0 to 1000 relative to image height and width), and "bold" (boolean).';
-
+  let response: Response;
   try {
-    const ai = new GoogleGenAI({ apiKey: trimmed });
-    const interaction = await ai.interactions.create({
-      model: GEMINI_OCR_MODEL,
-      input: [
-        {
-          type: 'image',
-          mime_type: mimeType,
-          data: base64Data,
-        },
-        {
-          type: 'text',
-          text: prompt,
-        },
-      ],
-      generation_config: {
-        thinking_level: 'low',
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            blocks: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  text: { type: 'string' },
-                  box_2d: {
-                    type: 'array',
-                    items: { type: 'number' },
-                  },
-                  bold: { type: 'boolean' },
-                },
-                required: ['text', 'box_2d'],
-              },
-            },
-          },
-          required: ['blocks'],
-        },
-      },
-      store: false,
+    response = await fetch('/api/gemini/ocr-blocks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mimeType, base64Data }),
     });
-
-    const textOut = extractInteractionText(
-      interaction as Parameters<typeof extractInteractionText>[0],
+  } catch {
+    throw new GeminiOcrError(
+      'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ AI OCR ได้ กรุณาตรวจสอบการเชื่อมต่ออินเทอร์เน็ตแล้วลองใหม่อีกครั้ง',
+      false,
     );
-
-    if (!textOut.trim()) {
-      throw new GeminiOcrError(
-        'AI OCR ไม่ส่งผลลัพธ์ข้อความกลับมา กรุณาลองกดสแกนใหม่อีกครั้ง',
-        false,
-      );
-    }
-
-    const parsed = parseOcrItemsFromText(textOut);
-    if (parsed.length === 0) {
-      throw new GeminiOcrError(
-        'ไม่สามารถแปลงผลลัพธ์ตำแหน่งข้อความจาก AI OCR ได้ กรุณาลองสแกนใหม่อีกครั้ง',
-        false,
-      );
-    }
-
-    const sampler = await createImageSampler(pagePreviewDataUrl);
-    const blocks: DetectedTextBlock[] = [];
-
-    parsed.forEach((item, idx) => {
-      const txt =
-        typeof item.text === 'string'
-          ? item.text.trim()
-          : typeof item.content === 'string'
-            ? item.content.trim()
-            : '';
-      const rawBox = Array.isArray(item.box_2d)
-        ? item.box_2d
-        : Array.isArray(item.bbox)
-          ? item.bbox
-          : null;
-      if (!txt || !rawBox || rawBox.length < 4) return;
-
-      let [ymin, xmin, ymax, xmax] = rawBox.map((n) => Number(n) || 0);
-      // Handle normalized 0..1 coordinates if returned instead of 0..1000
-      if (Math.max(ymin, xmin, ymax, xmax) <= 1.05 && Math.max(ymax, xmax) > 0) {
-        ymin *= 1000;
-        xmin *= 1000;
-        ymax *= 1000;
-        xmax *= 1000;
-      }
-      if (ymin > ymax) [ymin, ymax] = [ymax, ymin];
-      if (xmin > xmax) [xmin, xmax] = [xmax, xmin];
-
-      const xPct = Math.max(0, Math.min(0.985, xmin / 1000));
-      const yPct = Math.max(0, Math.min(0.985, ymin / 1000));
-      const wPct = Math.max(0.012, Math.min(1 - xPct, (xmax - xmin) / 1000));
-      const hPct = Math.max(0.01, Math.min(1 - yPct, (ymax - ymin) / 1000));
-      const estPtH = hPct * Math.max(100, pagePtHeight);
-      const fontSize = Math.max(7, Math.min(48, Math.round(estPtH * 0.72 * 2) / 2));
-      const maskColor = sampler ? sampler(xPct, yPct, wPct, hPct) : '#ffffff';
-
-      blocks.push({
-        id: `ocr-${pageNumber}-${idx}-${Date.now()}`,
-        pageNumber,
-        origText: txt,
-        origXPct: xPct,
-        origYPct: yPct,
-        origWPct: wPct,
-        origHPct: hPct,
-        maskColor,
-        status: 'original',
-        text: txt,
-        xPct,
-        yPct,
-        wPct,
-        hPct,
-        fontFamily: 'th-sarabun',
-        fontSize,
-        color: '#0f172a',
-        bgColor: null,
-        bold: Boolean(item.bold),
-        italic: false,
-        underline: false,
-        strikethrough: false,
-        align: 'left',
-        opacity: 1,
-      });
-    });
-
-    return blocks;
-  } catch (err) {
-    if (err instanceof GeminiOcrError) throw err;
-    throw formatGeminiApiError(err);
   }
+
+  let data: { rawText?: string; error?: string } = {};
+  try {
+    data = (await response.json()) as { rawText?: string; error?: string };
+  } catch {
+    // ignore malformed json body
+  }
+
+  if (!response.ok) {
+    const isConfigErr = response.status === 401 || response.status === 403 || response.status === 503;
+    throw new GeminiOcrError(
+      data.error || `เกิดข้อผิดพลาดในการสแกนข้อความจากเซิร์ฟเวอร์ (${response.status})`,
+      isConfigErr,
+    );
+  }
+
+  const textOut = typeof data.rawText === 'string' ? data.rawText : '';
+  if (!textOut.trim()) {
+    throw new GeminiOcrError(
+      'AI OCR ไม่ส่งผลลัพธ์ข้อความกลับมา กรุณาลองกดสแกนใหม่อีกครั้ง',
+      false,
+    );
+  }
+
+  const parsed = parseOcrItemsFromText(textOut);
+  if (parsed.length === 0) {
+    throw new GeminiOcrError(
+      'ไม่สามารถแปลงผลลัพธ์ตำแหน่งข้อความจาก AI OCR ได้ กรุณาลองสแกนใหม่อีกครั้ง',
+      false,
+    );
+  }
+
+  const sampler = await createImageSampler(pagePreviewDataUrl);
+  const blocks: DetectedTextBlock[] = [];
+
+  parsed.forEach((item, idx) => {
+    const txt =
+      typeof item.text === 'string'
+        ? item.text.trim()
+        : typeof item.content === 'string'
+          ? item.content.trim()
+          : '';
+    const rawBox = Array.isArray(item.box_2d)
+      ? item.box_2d
+      : Array.isArray(item.bbox)
+        ? item.bbox
+        : null;
+    if (!txt || !rawBox || rawBox.length < 4) return;
+
+    let [ymin, xmin, ymax, xmax] = rawBox.map((n) => Number(n) || 0);
+    // Handle normalized 0..1 coordinates if returned instead of 0..1000
+    if (Math.max(ymin, xmin, ymax, xmax) <= 1.05 && Math.max(ymax, xmax) > 0) {
+      ymin *= 1000;
+      xmin *= 1000;
+      ymax *= 1000;
+      xmax *= 1000;
+    }
+    if (ymin > ymax) [ymin, ymax] = [ymax, ymin];
+    if (xmin > xmax) [xmin, xmax] = [xmax, xmin];
+
+    const xPct = Math.max(0, Math.min(0.985, xmin / 1000));
+    const yPct = Math.max(0, Math.min(0.985, ymin / 1000));
+    const wPct = Math.max(0.012, Math.min(1 - xPct, (xmax - xmin) / 1000));
+    const hPct = Math.max(0.01, Math.min(1 - yPct, (ymax - ymin) / 1000));
+    const estPtH = hPct * Math.max(100, pagePtHeight);
+    const fontSize = Math.max(7, Math.min(48, Math.round(estPtH * 0.72 * 2) / 2));
+    const maskColor = sampler ? sampler(xPct, yPct, wPct, hPct) : '#ffffff';
+
+    blocks.push({
+      id: `ocr-${pageNumber}-${idx}-${Date.now()}`,
+      pageNumber,
+      origText: txt,
+      origXPct: xPct,
+      origYPct: yPct,
+      origWPct: wPct,
+      origHPct: hPct,
+      maskColor,
+      status: 'original',
+      text: txt,
+      xPct,
+      yPct,
+      wPct,
+      hPct,
+      fontFamily: 'th-sarabun',
+      fontSize,
+      color: '#0f172a',
+      bgColor: null,
+      bold: Boolean(item.bold),
+      italic: false,
+      underline: false,
+      strikethrough: false,
+      align: 'left',
+      opacity: 1,
+    });
+  });
+
+  return blocks;
 }
 
 /**

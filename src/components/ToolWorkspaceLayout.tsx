@@ -53,6 +53,7 @@ export function ToolWorkspaceLayout({
   const nav = useToolNavigation();
   const isInsideReader = Boolean(nav?.isInsideReader);
   const [forwardOpen, setForwardOpen] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
   const forwardRef = useRef<HTMLDivElement>(null);
   const handledReaderResultRef = useRef<ProcessedResult | null>(null);
 
@@ -292,11 +293,20 @@ export function ToolWorkspaceLayout({
 
             <button
               type="button"
-              onClick={() => triggerDownload(result.data, result.filename, result.mimeType)}
-              className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-xs transition-colors whitespace-nowrap cursor-pointer"
+              disabled={isDownloading}
+              onClick={async () => {
+                if (isDownloading) return;
+                setIsDownloading(true);
+                try {
+                  await triggerDownload(result.data, result.filename, result.mimeType);
+                } finally {
+                  setIsDownloading(false);
+                }
+              }}
+              className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg shadow-xs transition-colors whitespace-nowrap cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              <span>ดาวน์โหลดไฟล์</span>
+              <span>{isDownloading ? 'กำลังเลือกตำแหน่งบันทึก...' : 'ดาวน์โหลดไฟล์'}</span>
             </button>
           </div>
         </div>

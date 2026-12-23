@@ -1,23 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import { Document, Packer, Paragraph, TextRun } from 'docx';
 import {
-  AlertTriangle,
   Check,
   Copy,
   Download,
   FileText,
-  KeyRound,
   RefreshCw,
-  Settings,
   Sparkles,
 } from 'lucide-react';
 import { ToolDefinition } from '../../../types/tools';
-import { useGeminiKey } from '../../../contexts/GeminiKeyContext';
 import { useInitialFile } from '../../../hooks/useInitialFile';
 import {
   extractThaiTextFromPngDataUrl,
   GeminiOcrError,
-  getStoredGeminiApiKey,
 } from '../../../utils/geminiKeyStorage';
 import {
   closePdfJsDocument,
@@ -39,8 +34,6 @@ interface Props {
 }
 
 export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
-  const { apiKey, hasKey, openSettings } = useGeminiKey();
-
   const [file, setFile] = useState<File | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [extractedText, setExtractedText] = useState('');
@@ -53,7 +46,6 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
   const [progress, setProgress] = useState(0);
   const [progressLabel, setProgressLabel] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [isKeyError, setIsKeyError] = useState(false);
 
   const pdfJsRef = useRef<PdfJsDoc | null>(null);
   const cancelRunRef = useRef(false);
@@ -65,17 +57,9 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
     };
   }, []);
 
-  const runOcrExtraction = async (doc: PdfJsDoc, overrideKey?: string) => {
-    const activeKey = ((overrideKey ?? apiKey) || getStoredGeminiApiKey()).trim();
-    if (!activeKey) {
-      setError('ยังไม่ได้ตั้งค่า Gemini API Key กรุณาตั้งค่าคีย์ก่อนเริ่มถอดข้อความ');
-      setIsKeyError(true);
-      return;
-    }
-
+  const runOcrExtraction = async (doc: PdfJsDoc) => {
     cancelRunRef.current = false;
     setError(null);
-    setIsKeyError(false);
     setExtractedText('');
     setCompletedPages(0);
     setIsProcessing(true);
@@ -95,7 +79,7 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
         setProgress(Math.round(((p - 0.6) / doc.numPages) * 100));
         setProgressLabel(`กำลังถอดข้อความภาษาไทยด้วย AI หน้า ${p} / ${doc.numPages}...`);
 
-        const pageText = await extractThaiTextFromPngDataUrl(activeKey, dataUrl);
+        const pageText = await extractThaiTextFromPngDataUrl(dataUrl);
         if (cancelRunRef.current) return;
 
         pageTexts.push(pageText);
@@ -106,10 +90,8 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
     } catch (err) {
       if (err instanceof GeminiOcrError) {
         setError(err.message);
-        setIsKeyError(err.isKeyError);
       } else {
         setError(err instanceof Error ? err.message : 'ไม่สามารถถอดข้อความจาก PDF ได้');
-        setIsKeyError(false);
       }
     } finally {
       setIsProcessing(false);
@@ -120,12 +102,10 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
     const f = files[0];
     if (!f || (!f.name.toLowerCase().endsWith('.pdf') && f.type !== 'application/pdf')) {
       setError('กรุณาเลือกไฟล์นามสกุล .pdf เท่านั้น');
-      setIsKeyError(false);
       return;
     }
 
     setError(null);
-    setIsKeyError(false);
     setExtractedText('');
     setCompletedPages(0);
     setIsProcessing(true);
@@ -140,16 +120,9 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
       setFile(f);
       setNumPages(doc.numPages);
 
-      const currentKey = (apiKey || getStoredGeminiApiKey()).trim();
-      if (currentKey) {
-        await runOcrExtraction(doc, currentKey);
-      } else {
-        setIsProcessing(false);
-        setProgress(0);
-      }
+      await runOcrExtraction(doc);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ไม่สามารถเปิดไฟล์ PDF ได้');
-      setIsKeyError(false);
       setIsProcessing(false);
     }
   };
@@ -215,7 +188,7 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
       });
 
       const blob = await Packer.toBlob(doc);
-      triggerDownload(
+      await triggerDownload(
         blob,
         `${stripExtension(file.name)}_ocr.docx`,
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -238,7 +211,6 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
     setProgress(0);
     setIsProcessing(false);
     setError(null);
-    setIsKeyError(false);
   };
 
   const lineCount = extractedText ? extractedText.split(/\r?\n/).length : 0;
@@ -250,59 +222,12 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
       isProcessing={isProcessing}
       progress={progress}
       progressLabel={progressLabel}
-      error={isKeyError ? null : error}
+      error={error}
       onDismissError={() => setError(null)}
       result={null}
       onReset={file ? handleReset : undefined}
     >
       <div className="space-y-4">
-        {/* Missing API Key Warning Banner */}
-        {!hasKey && (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-950">
-            <div className="flex items-start gap-3">
-              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-              <div>
-                <p className="text-sm font-semibold">ยังไม่ได้ตั้งค่า Gemini API Key</p>
-                <p className="text-xs sm:text-sm text-amber-800 mt-0.5">
-                  ฟีเจอร์ AI OCR ใช้คีย์ของคุณเอง (BYOK) เก็บในเบราว์เซอร์เท่านั้น กรุณาตั้งค่าคีย์ก่อนถอดข้อความ
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={openSettings}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Settings className="w-4 h-4" />
-              <span>ตั้งค่า API Key</span>
-            </button>
-          </div>
-        )}
-
-        {/* API Key / Quota Error Banner with quick Settings trigger */}
-        {isKeyError && error && (
-          <div
-            role="alert"
-            className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-red-50 border border-red-200 text-red-950"
-          >
-            <div className="flex items-start gap-3">
-              <KeyRound className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
-              <div>
-                <p className="text-sm font-semibold">ไม่สามารถใช้งาน Gemini API Key ได้</p>
-                <p className="text-xs sm:text-sm text-red-700 mt-0.5">{error}</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={openSettings}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Settings className="w-4 h-4" />
-              <span>แก้ไข API Key</span>
-            </button>
-          </div>
-        )}
-
         {!file ? (
           <FileDropzone
             accept=".pdf,application/pdf"
@@ -333,10 +258,6 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
                   type="button"
                   disabled={isProcessing}
                   onClick={() => {
-                    if (!hasKey) {
-                      openSettings();
-                      return;
-                    }
                     if (pdfJsRef.current) {
                       void runOcrExtraction(pdfJsRef.current);
                     }

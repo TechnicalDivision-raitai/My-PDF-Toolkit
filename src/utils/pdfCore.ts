@@ -336,14 +336,95 @@ export function stripExtension(filename: string): string {
   return filename.replace(/\.[^/.]+$/, '');
 }
 
-export function triggerDownload(data: Uint8Array | Blob, filename: string, mimeType = 'application/pdf') {
+interface SavePickerFileType {
+  description?: string;
+  accept: Record<string, string[]>;
+}
+
+interface SavePickerWindow {
+  showSaveFilePicker?: (options?: {
+    suggestedName?: string;
+    excludeAcceptAllOption?: boolean;
+    types?: SavePickerFileType[];
+  }) => Promise<{
+    createWritable: () => Promise<{
+      write: (data: Blob) => Promise<void>;
+      close: () => Promise<void>;
+    }>;
+  }>;
+}
+
+function getSaveFileTypes(filename: string, mimeType: string): SavePickerFileType[] {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.pdf') || mimeType === 'application/pdf') {
+    return [{ description: 'เอกสาร PDF (*.pdf)', accept: { 'application/pdf': ['.pdf'] } }];
+  }
+  if (
+    lower.endsWith('.docx') ||
+    mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  ) {
+    return [
+      {
+        description: 'เอกสาร Microsoft Word (*.docx)',
+        accept: {
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
+        },
+      },
+    ];
+  }
+  if (lower.endsWith('.zip') || mimeType === 'application/zip') {
+    return [{ description: 'ไฟล์บีบอัด ZIP (*.zip)', accept: { 'application/zip': ['.zip'] } }];
+  }
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg') || mimeType === 'image/jpeg') {
+    return [{ description: 'รูปภาพ JPEG (*.jpg)', accept: { 'image/jpeg': ['.jpg', '.jpeg'] } }];
+  }
+  if (lower.endsWith('.png') || mimeType === 'image/png') {
+    return [{ description: 'รูปภาพ PNG (*.png)', accept: { 'image/png': ['.png'] } }];
+  }
+  return [];
+}
+
+/**
+ * Prompts the user to choose a save location & filename using the native Save As dialog
+ * (File System Access API) when available, falling back to browser download when restricted
+ * (e.g. inside a cross-origin preview iframe or unsupported browser).
+ * Returns `true` if saved/downloaded, or `false` if the user cancelled the Save As dialog.
+ */
+export async function triggerDownload(
+  data: Uint8Array | Blob,
+  filename: string,
+  mimeType = 'application/pdf',
+): Promise<boolean> {
   const blob = data instanceof Blob ? data : new Blob([data.slice().buffer], { type: mimeType });
+  const safeName = (filename || 'document.pdf').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+
+  const pickerWin = (typeof window !== 'undefined' ? window : null) as SavePickerWindow | null;
+  if (pickerWin && typeof pickerWin.showSaveFilePicker === 'function') {
+    const types = getSaveFileTypes(safeName, mimeType);
+    try {
+      const handle = await pickerWin.showSaveFilePicker({
+        suggestedName: safeName,
+        ...(types.length > 0 ? { types } : {}),
+      });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return true;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return false;
+      }
+      // Fall back to standard browser download when cross-origin iframe or browser blocks picker
+    }
+  }
+
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.download = safeName;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return true;
 }

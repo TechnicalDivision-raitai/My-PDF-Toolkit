@@ -245,7 +245,7 @@ export function PdfToJpgTool({ tool, onBack, initialFile }: Props) {
                       type="button"
                       onClick={async () => {
                         const b = await dataUrlToUint8Array(img.dataUrl);
-                        triggerDownload(b, img.filename, 'image/jpeg');
+                        await triggerDownload(b, img.filename, 'image/jpeg');
                       }}
                       className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-amber-700 bg-amber-50 hover:bg-amber-100 rounded-md cursor-pointer"
                     >

@@ -661,11 +661,12 @@ export function PdfReaderTool({
     performCloseAllTabs();
   };
 
-  const handleDownloadTab = (tab: ReaderTab) => {
-    triggerDownload(tab.bytes, tab.file.name, 'application/pdf');
-    if (tab.isDirty) {
+  const handleDownloadTab = async (tab: ReaderTab): Promise<boolean> => {
+    const saved = await triggerDownload(tab.bytes, tab.file.name, 'application/pdf');
+    if (saved && tab.isDirty) {
       setTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, isDirty: false } : t)));
     }
+    return saved;
   };
 
   const handleOpenToolInReader = (targetId: ToolId, sourceFile: File, sourceTabId: string) => {
@@ -894,7 +895,11 @@ export function PdfReaderTool({
         iframe.contentWindow?.focus();
         iframe.contentWindow?.print();
       } catch {
-        triggerDownload(activeTab.bytes, activeTab.file.name || 'document.pdf', 'application/pdf');
+        void triggerDownload(
+          activeTab.bytes,
+          activeTab.file.name || 'document.pdf',
+          'application/pdf',
+        );
       }
       setTimeout(() => {
         if (document.body.contains(iframe)) document.body.removeChild(iframe);
@@ -1264,7 +1269,7 @@ export function PdfReaderTool({
 
           <button
             type="button"
-            onClick={() => handleDownloadTab(activeTab)}
+            onClick={() => void handleDownloadTab(activeTab)}
             title={
               activeTab.isDirty
                 ? 'ไฟล์นี้มีการแก้ไขที่ยังไม่ได้บันทึก กดเพื่อบันทึก/ดาวน์โหลด'
@@ -1626,17 +1631,29 @@ export function PdfReaderTool({
                   const target = pendingCloseConfirm;
                   setPendingCloseConfirm(null);
                   if (target.type === 'single') {
-                    handleDownloadTab(target.tab);
-                    performCloseTab(target.tab.id);
-                  } else {
-                    for (let i = 0; i < target.dirtyTabs.length; i++) {
-                      const t = target.dirtyTabs[i];
-                      triggerDownload(t.bytes, t.file.name, 'application/pdf');
-                      if (i < target.dirtyTabs.length - 1) {
-                        await new Promise((r) => window.setTimeout(r, 150));
-                      }
+                    const saved = await handleDownloadTab(target.tab);
+                    if (saved) {
+                      performCloseTab(target.tab.id);
                     }
-                    performCloseAllTabs();
+                  } else {
+                    const savedIds = new Set<string>();
+                    let allSaved = true;
+                    for (const t of target.dirtyTabs) {
+                      const saved = await triggerDownload(t.bytes, t.file.name, 'application/pdf');
+                      if (!saved) {
+                        allSaved = false;
+                        break;
+                      }
+                      savedIds.add(t.id);
+                    }
+                    if (savedIds.size > 0) {
+                      setTabs((prev) =>
+                        prev.map((t) => (savedIds.has(t.id) ? { ...t, isDirty: false } : t)),
+                      );
+                    }
+                    if (allSaved) {
+                      performCloseAllTabs();
+                    }
                   }
                 }}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-xs cursor-pointer"

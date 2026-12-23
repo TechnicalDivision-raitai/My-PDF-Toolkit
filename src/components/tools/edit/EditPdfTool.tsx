@@ -88,7 +88,6 @@ import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
 import { useInitialFile } from '../../../hooks/useInitialFile';
 import { useToolNavigation } from '../../../contexts/ToolNavigationContext';
-import { useGeminiKey } from '../../../contexts/GeminiKeyContext';
 
 type OverlayItem =
   | {
@@ -195,7 +194,6 @@ function loadSavedSignaturesFromStorage(): SavedSignature[] {
 export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   const nav = useToolNavigation();
   const isInsideReader = Boolean(nav?.isInsideReader);
-  const { apiKey, hasKey, openSettings } = useGeminiKey();
 
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
@@ -636,16 +634,10 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
 
   const runAiOcrOnCurrentPage = async () => {
     if (!pagePreviewUrl) return;
-    if (!hasKey) {
-      setError('การตรวจจับข้อความจากภาพสแกน (AI OCR) ต้องใช้ Gemini API Key กรุณาตั้งค่าคีย์ก่อนใช้งาน');
-      openSettings();
-      return;
-    }
     setError(null);
     setIsOcrScanning(true);
     try {
       const blocks = await detectScannedTextBlocksWithGemini({
-        apiKey,
         pagePreviewDataUrl: pagePreviewUrl,
         pageNumber: currentPage,
         pagePtWidth: pagePtSize.width,

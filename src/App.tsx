@@ -2,8 +2,6 @@ import { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { CategoryId, TOOLS, ToolId } from './types/tools';
 import { ToolNavigationContext } from './contexts/ToolNavigationContext';
-import { GeminiKeyProvider } from './contexts/GeminiKeyContext';
-import { ApiKeySettingsModal } from './components/ApiKeySettingsModal';
 import { PdfPasswordModal } from './components/PdfPasswordModal';
 import { TopBar } from './components/TopBar';
 import { Dashboard } from './components/Dashboard';
@@ -136,9 +134,8 @@ export default function App() {
   };
 
   return (
-    <GeminiKeyProvider>
-      <ToolNavigationContext.Provider value={{ forwardFile: openTool }}>
-        <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+    <ToolNavigationContext.Provider value={{ forwardFile: openTool }}>
+      <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
           <TopBar
             activeToolId={activeToolId}
             onGoHome={() => navigateCategory('all')}
@@ -188,7 +185,6 @@ export default function App() {
           </footer>
         )}
         <OfflineBanner />
-        <ApiKeySettingsModal />
         <PdfPasswordModal />
 
         {pendingNavAction && (
@@ -251,6 +247,5 @@ export default function App() {
         )}
       </div>
     </ToolNavigationContext.Provider>
-    </GeminiKeyProvider>
   );
 }
