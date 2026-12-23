@@ -1,7 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 
 export const GEMINI_API_KEY_STORAGE_KEY = 'gemini_api_key';
-export const GEMINI_OCR_MODEL = 'gemini-3.5-flash-lite';
+export const GEMINI_OCR_MODEL = 'gemini-helium';
 
 export const THAI_OCR_PROMPT =
   'ถอดข้อความภาษาไทยทั้งหมดจากรูปภาพนี้ให้ตรงตามต้นฉบับทุกตัวอักษร รักษาการเว้นบรรทัดและโครงสร้างเอกสาร ไม่ต้องสรุป ไม่ต้องอธิบายเพิ่ม';
@@ -96,7 +96,7 @@ export function formatGeminiApiError(err: unknown): GeminiOcrError {
   );
 }
 
-function extractInteractionText(interaction: {
+export function extractInteractionText(interaction: {
   output_text?: string;
   steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
 }): string {

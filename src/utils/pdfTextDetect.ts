@@ -4,6 +4,7 @@ import { PdfJsDoc, loadHtmlImage } from './pdfCore';
 import {
   GEMINI_OCR_MODEL,
   GeminiOcrError,
+  extractInteractionText,
   formatGeminiApiError,
 } from './geminiKeyStorage';
 
@@ -806,6 +807,144 @@ export async function detectPageTextBlocks(
   return blocks;
 }
 
+interface RawOcrItem {
+  text?: string;
+  content?: string;
+  box_2d?: number[];
+  bbox?: number[];
+  bold?: boolean;
+}
+
+async function prepareOcrImagePayload(
+  pagePreviewDataUrl: string,
+): Promise<{ mimeType: string; base64Data: string }> {
+  try {
+    const img = await loadHtmlImage(pagePreviewDataUrl);
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    if (natW > 0 && natH > 0) {
+      const maxDim = 1600;
+      const scale = Math.min(1, maxDim / Math.max(natW, natH));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(natW * scale));
+      canvas.height = Math.max(1, Math.round(natH * scale));
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const jpegUrl = canvas.toDataURL('image/jpeg', 0.9);
+        const idx = jpegUrl.indexOf(',');
+        if (idx !== -1) {
+          return {
+            mimeType: 'image/jpeg',
+            base64Data: jpegUrl.slice(idx + 1),
+          };
+        }
+      }
+    }
+  } catch {
+    // Fallback to original image data URL
+  }
+  const base64Data = pagePreviewDataUrl.includes(',')
+    ? pagePreviewDataUrl.split(',')[1]
+    : pagePreviewDataUrl;
+  const mimeType = pagePreviewDataUrl.startsWith('data:image/png')
+    ? 'image/png'
+    : 'image/jpeg';
+  return { mimeType, base64Data };
+}
+
+function parseOcrItemsFromText(rawText: string): RawOcrItem[] {
+  const cleaned = rawText
+    .replace(/```json\s*/gi, '')
+    .replace(/```/g, '')
+    .trim();
+  if (!cleaned) return [];
+
+  const extractArray = (parsed: unknown): RawOcrItem[] | null => {
+    if (Array.isArray(parsed)) return parsed as RawOcrItem[];
+    if (parsed && typeof parsed === 'object') {
+      const rec = parsed as Record<string, unknown>;
+      for (const k of ['blocks', 'items', 'text_blocks', 'results', 'data']) {
+        if (Array.isArray(rec[k])) return rec[k] as RawOcrItem[];
+      }
+    }
+    return null;
+  };
+
+  try {
+    const direct = extractArray(JSON.parse(cleaned));
+    if (direct) return direct;
+  } catch {
+    // Try extracting substring or recovering complete objects from truncated JSON
+  }
+
+  const objStart = cleaned.indexOf('{');
+  const objEnd = cleaned.lastIndexOf('}');
+  if (objStart !== -1 && objEnd > objStart) {
+    try {
+      const directObj = extractArray(JSON.parse(cleaned.slice(objStart, objEnd + 1)));
+      if (directObj) return directObj;
+    } catch {
+      // continue to array/object recovery
+    }
+  }
+
+  const arrStart = cleaned.indexOf('[');
+  const arrEnd = cleaned.lastIndexOf(']');
+  if (arrStart !== -1 && arrEnd > arrStart) {
+    try {
+      const directArr = extractArray(JSON.parse(cleaned.slice(arrStart, arrEnd + 1)));
+      if (directArr) return directArr;
+    } catch {
+      // continue to balanced-brace recovery
+    }
+  }
+
+  // Balanced-brace recovery if output hit token limit before closing ']'
+  const scanFrom = arrStart !== -1 ? arrStart + 1 : 0;
+  const recovered: RawOcrItem[] = [];
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  let itemStart = -1;
+
+  for (let i = scanFrom; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inStr) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = !inStr;
+      continue;
+    }
+    if (inStr) continue;
+    if (ch === '{') {
+      if (depth === 0) itemStart = i;
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0 && itemStart !== -1) {
+        try {
+          const item = JSON.parse(cleaned.slice(itemStart, i + 1)) as RawOcrItem;
+          if (item && typeof item === 'object') recovered.push(item);
+        } catch {
+          // ignore malformed object
+        }
+        itemStart = -1;
+      }
+    }
+  }
+
+  return recovered;
+}
+
 /**
  * Optional AI OCR bounding-box detection for scanned/image-only PDF pages using the user's Gemini API Key.
  */
@@ -822,15 +961,10 @@ export async function detectScannedTextBlocksWithGemini(options: {
     throw new GeminiOcrError('ยังไม่ได้ตั้งค่า Gemini API Key กรุณาตั้งค่าคีย์ก่อนใช้งาน', true);
   }
 
-  const base64Data = pagePreviewDataUrl.includes(',')
-    ? pagePreviewDataUrl.split(',')[1]
-    : pagePreviewDataUrl;
-  const mimeType = pagePreviewDataUrl.startsWith('data:image/png')
-    ? 'image/png'
-    : 'image/jpeg';
+  const { mimeType, base64Data } = await prepareOcrImagePayload(pagePreviewDataUrl);
 
   const prompt =
-    'ตรวจจับข้อความทุกบรรทัดหรือทุกช่องข้อความในหน้าเอกสารนี้ แล้วตอบกลับเป็น JSON Array เท่านั้น (ห้ามมีข้อความอื่นนอก JSON) โดยแต่ละรายการมีรูปแบบ {"text":"ข้อความที่อ่านได้","box_2d":[ymin,xmin,ymax,xmax],"bold":false} โดย box_2d เป็นพิกัดสัดส่วน 0 ถึง 1000 ของความสูงและความกว้างหน้ากระดาษ';
+    'Read every line or distinct text field in this scanned document page (including Thai text, Thai numerals, Arabic numerals, and English). Return a JSON object with a "blocks" array. Each item must have: "text" (exact string read), "box_2d" ([ymin, xmin, ymax, xmax] normalized from 0 to 1000 relative to image height and width), and "bold" (boolean).';
 
   try {
     const ai = new GoogleGenAI({ apiKey: trimmed });
@@ -847,56 +981,90 @@ export async function detectScannedTextBlocksWithGemini(options: {
           text: prompt,
         },
       ],
+      generation_config: {
+        thinking_level: 'low',
+      },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            blocks: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  text: { type: 'string' },
+                  box_2d: {
+                    type: 'array',
+                    items: { type: 'number' },
+                  },
+                  bold: { type: 'boolean' },
+                },
+                required: ['text', 'box_2d'],
+              },
+            },
+          },
+          required: ['blocks'],
+        },
+      },
       store: false,
     });
 
-    const rawObj = interaction as {
-      output_text?: string;
-      steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
-    };
-    let textOut = '';
-    if (typeof rawObj.output_text === 'string' && rawObj.output_text.length > 0) {
-      textOut = rawObj.output_text;
-    } else if (Array.isArray(rawObj.steps)) {
-      textOut = rawObj.steps
-        .filter((s) => s.type === 'model_output' && Array.isArray(s.content))
-        .flatMap((s) => s.content ?? [])
-        .filter((c) => c.type === 'text' && typeof c.text === 'string')
-        .map((c) => c.text ?? '')
-        .join('');
+    const textOut = extractInteractionText(
+      interaction as Parameters<typeof extractInteractionText>[0],
+    );
+
+    if (!textOut.trim()) {
+      throw new GeminiOcrError(
+        'AI OCR ไม่ส่งผลลัพธ์ข้อความกลับมา กรุณาลองกดสแกนใหม่อีกครั้ง',
+        false,
+      );
     }
 
-    const cleanedJson = textOut
-      .replace(/```json\s*/gi, '')
-      .replace(/```/g, '')
-      .trim();
-    const arrayStart = cleanedJson.indexOf('[');
-    const arrayEnd = cleanedJson.lastIndexOf(']');
-    if (arrayStart === -1 || arrayEnd <= arrayStart) {
-      return [];
+    const parsed = parseOcrItemsFromText(textOut);
+    if (parsed.length === 0) {
+      throw new GeminiOcrError(
+        'ไม่สามารถแปลงผลลัพธ์ตำแหน่งข้อความจาก AI OCR ได้ กรุณาลองสแกนใหม่อีกครั้ง',
+        false,
+      );
     }
-
-    const parsed = JSON.parse(cleanedJson.slice(arrayStart, arrayEnd + 1)) as Array<{
-      text?: string;
-      box_2d?: [number, number, number, number];
-      bold?: boolean;
-    }>;
-
-    if (!Array.isArray(parsed)) return [];
 
     const sampler = await createImageSampler(pagePreviewDataUrl);
     const blocks: DetectedTextBlock[] = [];
 
     parsed.forEach((item, idx) => {
-      const txt = typeof item.text === 'string' ? item.text.trim() : '';
-      if (!txt || !Array.isArray(item.box_2d) || item.box_2d.length < 4) return;
-      const [ymin, xmin, ymax, xmax] = item.box_2d.map((n) => Number(n) || 0);
-      const xPct = Math.max(0, Math.min(0.98, xmin / 1000));
-      const yPct = Math.max(0, Math.min(0.98, ymin / 1000));
-      const wPct = Math.max(0.02, Math.min(1 - xPct, (xmax - xmin) / 1000));
-      const hPct = Math.max(0.012, Math.min(1 - yPct, (ymax - ymin) / 1000));
+      const txt =
+        typeof item.text === 'string'
+          ? item.text.trim()
+          : typeof item.content === 'string'
+            ? item.content.trim()
+            : '';
+      const rawBox = Array.isArray(item.box_2d)
+        ? item.box_2d
+        : Array.isArray(item.bbox)
+          ? item.bbox
+          : null;
+      if (!txt || !rawBox || rawBox.length < 4) return;
+
+      let [ymin, xmin, ymax, xmax] = rawBox.map((n) => Number(n) || 0);
+      // Handle normalized 0..1 coordinates if returned instead of 0..1000
+      if (Math.max(ymin, xmin, ymax, xmax) <= 1.05 && Math.max(ymax, xmax) > 0) {
+        ymin *= 1000;
+        xmin *= 1000;
+        ymax *= 1000;
+        xmax *= 1000;
+      }
+      if (ymin > ymax) [ymin, ymax] = [ymax, ymin];
+      if (xmin > xmax) [xmin, xmax] = [xmax, xmin];
+
+      const xPct = Math.max(0, Math.min(0.985, xmin / 1000));
+      const yPct = Math.max(0, Math.min(0.985, ymin / 1000));
+      const wPct = Math.max(0.012, Math.min(1 - xPct, (xmax - xmin) / 1000));
+      const hPct = Math.max(0.01, Math.min(1 - yPct, (ymax - ymin) / 1000));
       const estPtH = hPct * Math.max(100, pagePtHeight);
-      const fontSize = Math.max(8, Math.min(48, Math.round(estPtH * 0.72)));
+      const fontSize = Math.max(7, Math.min(48, Math.round(estPtH * 0.72 * 2) / 2));
       const maskColor = sampler ? sampler(xPct, yPct, wPct, hPct) : '#ffffff';
 
       blocks.push({
@@ -914,7 +1082,7 @@ export async function detectScannedTextBlocksWithGemini(options: {
         yPct,
         wPct,
         hPct,
-        fontFamily: 'sarabun',
+        fontFamily: 'th-sarabun',
         fontSize,
         color: '#0f172a',
         bgColor: null,
@@ -929,6 +1097,7 @@ export async function detectScannedTextBlocksWithGemini(options: {
 
     return blocks;
   } catch (err) {
+    if (err instanceof GeminiOcrError) throw err;
     throw formatGeminiApiError(err);
   }
 }

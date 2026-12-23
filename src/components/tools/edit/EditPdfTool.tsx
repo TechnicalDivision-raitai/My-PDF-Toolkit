@@ -268,7 +268,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   const [isFontUploading, setIsFontUploading] = useState(false);
 
   // Shape & Freehand drawing tool state
-  const [editorMode, setEditorMode] = useState<'select' | 'edit-text' | 'draw'>('edit-text');
+  const [editorMode, setEditorMode] = useState<'select' | 'edit-text' | 'draw'>('select');
   const [shapeMenuOpen, setShapeMenuOpen] = useState(false);
   const [colorPopover, setColorPopover] = useState<'fill' | 'stroke' | null>(null);
   const [opacityMenuOpen, setOpacityMenuOpen] = useState(false);
@@ -722,7 +722,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
       setBytes(data);
       setOverlays([]);
       setSelectedId(null);
-      setEditorMode('edit-text');
+      setEditorMode('select');
       setProgress(100);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ไม่สามารถเปิดไฟล์ PDF ได้');
@@ -1771,7 +1771,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
               setSelectedId(null);
               setSelectedDetectedId(null);
               setEditingTextId(null);
-              setEditorMode('edit-text');
+              setEditorMode('select');
               setPagePreviewUrl(null);
               setResult(null);
               setError(null);
@@ -1897,7 +1897,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
 
                 <button
                   type="button"
-                  onClick={() => setEditorMode((m) => (m === 'draw' ? 'edit-text' : 'draw'))}
+                  onClick={() => setEditorMode((m) => (m === 'draw' ? 'select' : 'draw'))}
                   title="วาดเส้นอิสระบนหน้ากระดาษ"
                   className={`p-1.5 rounded-md transition-colors cursor-pointer ${
                     editorMode === 'draw'
@@ -2734,7 +2734,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                   {editorMode === 'draw' && (
                     <button
                       type="button"
-                      onClick={() => setEditorMode('edit-text')}
+                      onClick={() => setEditorMode('select')}
                       className="px-2.5 py-1 rounded-md bg-violet-600 hover:bg-violet-700 text-white font-medium cursor-pointer"
                     >
                       เสร็จสิ้นการวาด
