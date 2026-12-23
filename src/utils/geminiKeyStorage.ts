@@ -1,7 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 
 export const GEMINI_API_KEY_STORAGE_KEY = 'gemini_api_key';
-export const GEMINI_OCR_MODEL = 'gemini-2.5-flash';
+export const GEMINI_OCR_MODEL = 'gemini-3.5-flash-lite';
 
 export const THAI_OCR_PROMPT =
   'ถอดข้อความภาษาไทยทั้งหมดจากรูปภาพนี้ให้ตรงตามต้นฉบับทุกตัวอักษร รักษาการเว้นบรรทัดและโครงสร้างเอกสาร ไม่ต้องสรุป ไม่ต้องอธิบายเพิ่ม';
