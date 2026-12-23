@@ -22,7 +22,7 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'My PDF Toolkit — ชุดเครื่องมือจัดการ PDF',
+          name: 'My PDF Toolkit — เครื่องมือแก้ไข PDF',
           short_name: 'PDF Toolkit',
           description:
             'ชุดเครื่องมือจัดการ แก้ไข และแปลงไฟล์ PDF ครบวงจร ทำงานแบบ Offline บนเบราว์เซอร์ 100%',
@@ -55,7 +55,22 @@ export default defineConfig(() => {
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,mjs,woff,woff2}'],
+          globIgnores: ['pdfjs/**'],
           runtimeCaching: [
+            {
+              urlPattern: /^\/pdfjs\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'pdfjs-assets-cache',
+                expiration: {
+                  maxEntries: 300,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',

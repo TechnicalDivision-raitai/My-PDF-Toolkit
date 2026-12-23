@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import { PDFDocument } from 'pdf-lib';
-import { FileText, Scissors } from 'lucide-react';
+import { ChevronLeft, ChevronRight, FileText, Scissors, X, ZoomIn } from 'lucide-react';
 import { ToolDefinition } from '../../../types/tools';
 import {
   closePdfJsDocument,
@@ -9,7 +9,9 @@ import {
   loadPdfJsDocument,
   loadPdfLibDocument,
   parseSplitGroups,
+  PdfJsDoc,
   readFileAsBytes,
+  renderPdfJsPageToCanvas,
   renderPdfJsPageToDataUrl,
   stripExtension,
 } from '../../../utils/pdfCore';
@@ -30,11 +32,42 @@ export function SplitTool({ tool, onBack }: Props) {
   const [rangeText, setRangeText] = useState('1-2, 3-4');
   const [mergeRangesIntoOne, setMergeRangesIntoOne] = useState(false);
 
+  // Full-size page reader modal inside SplitTool
+  const [zoomPage, setZoomPage] = useState<number | null>(null);
+  const zoomCanvasRef = useRef<HTMLCanvasElement>(null);
+  const pdfJsRef = useRef<PdfJsDoc | null>(null);
+
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
   const [progressLabel, setProgressLabel] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ProcessedResult | null>(null);
+
+  useEffect(() => {
+    return () => {
+      void closePdfJsDocument(pdfJsRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (zoomPage == null || !pdfJsRef.current) return;
+    let cancelled = false;
+    const renderModalPage = async () => {
+      const canvas = zoomCanvasRef.current;
+      const doc = pdfJsRef.current;
+      if (!canvas || !doc) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const { width, height } = await renderPdfJsPageToCanvas(doc, zoomPage, canvas, 1.35 * dpr);
+      if (!cancelled) {
+        canvas.style.width = `${Math.round(width / dpr)}px`;
+        canvas.style.height = `${Math.round(height / dpr)}px`;
+      }
+    };
+    void renderModalPage();
+    return () => {
+      cancelled = true;
+    };
+  }, [zoomPage]);
 
   const handleFile = async (files: File[]) => {
     const f = files[0];
@@ -50,18 +83,19 @@ export function SplitTool({ tool, onBack }: Props) {
     setProgressLabel('กำลังเปิดไฟล์ PDF และสร้างภาพตัวอย่าง...');
 
     try {
+      await closePdfJsDocument(pdfJsRef.current);
       const data = await readFileAsBytes(f);
       const pdfJsDoc = await loadPdfJsDocument(data);
+      pdfJsRef.current = pdfJsDoc;
       const total = pdfJsDoc.numPages;
 
       const previewLimit = Math.min(total, 12);
       const loadedThumbs: string[] = [];
       for (let p = 1; p <= previewLimit; p++) {
-        const { dataUrl } = await renderPdfJsPageToDataUrl(pdfJsDoc, p, 0.3);
+        const { dataUrl } = await renderPdfJsPageToDataUrl(pdfJsDoc, p, 0.65);
         loadedThumbs.push(dataUrl);
         setProgress(15 + (p / previewLimit) * 80);
       }
-      await closePdfJsDocument(pdfJsDoc);
 
       setFile(f);
       setBytes(data);
@@ -172,9 +206,12 @@ export function SplitTool({ tool, onBack }: Props) {
       onReset={
         file
           ? () => {
+              void closePdfJsDocument(pdfJsRef.current);
+              pdfJsRef.current = null;
               setFile(null);
               setBytes(null);
               setThumbs([]);
+              setZoomPage(null);
               setResult(null);
               setError(null);
             }
@@ -202,26 +239,36 @@ export function SplitTool({ tool, onBack }: Props) {
               </span>
             </div>
 
-            <div className="mt-4 grid grid-cols-3 sm:grid-cols-4 gap-3">
+            <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
               {thumbs.map((src, idx) => (
-                <div
+                <button
                   key={idx}
-                  className="border border-slate-200 rounded-lg overflow-hidden bg-slate-50"
+                  type="button"
+                  onClick={() => setZoomPage(idx + 1)}
+                  className="group relative text-left border border-slate-200 hover:border-orange-400 rounded-lg overflow-hidden bg-slate-50 cursor-pointer transition-colors"
                 >
-                  <img
-                    src={src}
-                    alt={`หน้า ${idx + 1}`}
-                    className="w-full aspect-[3/4] object-contain bg-white"
-                  />
+                  <div className="relative aspect-[3/4] bg-white">
+                    <img
+                      src={src}
+                      alt={`หน้า ${idx + 1}`}
+                      className="w-full h-full object-contain bg-white"
+                    />
+                    <span className="opacity-0 group-hover:opacity-100 transition-opacity absolute inset-0 bg-slate-900/20 flex items-center justify-center">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white text-slate-900 text-xs font-semibold shadow-sm">
+                        <ZoomIn className="w-3.5 h-3.5" />
+                        เปิดอ่าน
+                      </span>
+                    </span>
+                  </div>
                   <div className="py-1 text-center text-xs font-mono text-slate-600 border-t border-slate-100 tabular-nums">
                     หน้า {idx + 1}
                   </div>
-                </div>
+                </button>
               ))}
             </div>
             {numPages > thumbs.length && (
               <p className="mt-3 text-xs text-slate-500 text-center">
-                แสดงตัวอย่าง {thumbs.length} หน้าแรกจากทั้งหมด {numPages} หน้า
+                แสดงตัวอย่าง {thumbs.length} หน้าแรกจากทั้งหมด {numPages} หน้า (คลิกที่ภาพเพื่อขยายอ่าน)
               </p>
             )}
           </div>
@@ -298,6 +345,51 @@ export function SplitTool({ tool, onBack }: Props) {
               <Scissors className="w-4 h-4" />
               <span>แยกไฟล์ PDF</span>
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Full-size Page Reader Modal */}
+      {zoomPage != null && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-900/70 flex flex-col items-center justify-center p-4"
+        >
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={zoomPage <= 1}
+                  onClick={() => setZoomPage((p) => (p && p > 1 ? p - 1 : p))}
+                  className="p-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <span className="text-sm font-mono font-semibold text-slate-800 tabular-nums">
+                  หน้า {zoomPage} / {numPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={zoomPage >= numPages}
+                  onClick={() => setZoomPage((p) => (p && p < numPages ? p + 1 : p))}
+                  className="p-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomPage(null)}
+                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto bg-slate-200 p-5 flex justify-center">
+              <canvas ref={zoomCanvasRef} className="bg-white shadow-md block max-w-none" />
+            </div>
           </div>
         </div>
       )}

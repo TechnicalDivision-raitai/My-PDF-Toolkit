@@ -3,6 +3,7 @@ import { CategoryId, TOOLS, ToolId } from './types/tools';
 import { TopBar } from './components/TopBar';
 import { Dashboard } from './components/Dashboard';
 import { OfflineBanner } from './components/OfflineBanner';
+import { PdfReaderTool } from './components/tools/organize/PdfReaderTool';
 import { MergeTool } from './components/tools/organize/MergeTool';
 import { SplitTool } from './components/tools/organize/SplitTool';
 import { RemovePagesTool } from './components/tools/organize/RemovePagesTool';
@@ -42,6 +43,8 @@ export default function App() {
     const goBack = () => setActiveToolId(null);
 
     switch (activeTool.id) {
+      case 'pdf-reader':
+        return <PdfReaderTool tool={activeTool} onBack={goBack} />;
       case 'merge':
         return <MergeTool tool={activeTool} onBack={goBack} />;
       case 'split':

@@ -16,7 +16,8 @@ export type ToolId =
   | 'watermark'
   | 'crop'
   | 'edit-pdf'
-  | 'pdf-form';
+  | 'pdf-form'
+  | 'pdf-reader';
 
 export interface CategoryMeta {
   id: CategoryId;
@@ -77,7 +78,20 @@ export const CATEGORIES: Record<CategoryId, CategoryMeta> = {
 };
 
 export const TOOLS: ToolDefinition[] = [
-  // 1. Organize PDF (8 tools)
+  // 1. Organize PDF
+  {
+    id: 'pdf-reader',
+    category: 'organize',
+    name: 'เปิดอ่าน PDF',
+    englishName: 'PDF Reader',
+    description: 'เปิดอ่านเอกสาร PDF ซูมขยาย หมุนมุมมอง และดูสารบัญทุกหน้าได้อย่างคมชัด',
+    guide: [
+      'เลือกหรือวางไฟล์ PDF ที่ต้องการเปิดอ่าน',
+      'คลิกเลือกหน้าจากแถบสารบัญ ซูมเข้า-ออก หรือสลับโหมดอ่านต่อเนื่อง',
+      'สามารถหมุนมุมมองหรือสั่งพิมพ์เอกสารได้ทันที',
+    ],
+    iconName: 'BookOpen',
+  },
   {
     id: 'merge',
     category: 'organize',

@@ -10,6 +10,23 @@ export function ToolIcon({ id, name, className = 'w-10 h-10' }: ToolIconProps) {
   const key = id ?? name;
 
   switch (key) {
+    case 'pdf-reader':
+    case 'BookOpen':
+      return (
+        <svg viewBox="0 0 40 40" fill="none" className={className} aria-hidden="true">
+          <rect x="6" y="5" width="22" height="28" rx="4.5" fill="#FAD2C8" />
+          <rect x="10" y="7" width="22" height="28" rx="4.5" fill="#F05A3C" />
+          <path
+            d="M15 14H27M15 19H27M15 24H22"
+            stroke="#FFFFFF"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+          />
+          <circle cx="28" cy="27" r="6" fill="#FFFFFF" stroke="#E0482A" strokeWidth="2" />
+          <path d="M32.5 31.5L36 35" stroke="#E0482A" strokeWidth="2.4" strokeLinecap="round" />
+        </svg>
+      );
+
     // 1. Organize PDF — Coral / Orange-Red
     case 'merge':
     case 'Combine':

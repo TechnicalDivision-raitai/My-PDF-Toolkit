@@ -18,7 +18,17 @@ export async function readFileAsBytes(file: File): Promise<Uint8Array> {
  * transfers/detaches the underlying ArrayBuffer to its Web Worker.
  */
 export async function loadPdfJsDocument(bytes: Uint8Array): Promise<PdfJsDoc> {
-  const loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const loadingTask = pdfjsLib.getDocument({
+    data: bytes.slice(),
+    cMapUrl: `${origin}/pdfjs/cmaps/`,
+    cMapPacked: true,
+    standardFontDataUrl: `${origin}/pdfjs/standard_fonts/`,
+    wasmUrl: `${origin}/pdfjs/wasm/`,
+    iccUrl: `${origin}/pdfjs/iccs/`,
+    useSystemFonts: true,
+    disableWorkerRendering: true,
+  });
   return await loadingTask.promise;
 }
 
@@ -42,28 +52,23 @@ export async function loadPdfLibDocument(bytes: Uint8Array): Promise<PDFDocument
 export async function renderPdfJsPageToDataUrl(
   pdfDoc: PdfJsDoc,
   pageNumber: number,
-  scale = 0.45,
+  scale = 0.6,
   mimeType: 'image/png' | 'image/jpeg' = 'image/jpeg',
-  quality = 0.85,
+  quality = 0.88,
+  rotationOffset = 0,
 ): Promise<{ dataUrl: string; width: number; height: number }> {
   const page = await pdfDoc.getPage(pageNumber);
-  const viewport = page.getViewport({ scale });
+  const rotation = (page.rotate + rotationOffset) % 360;
+  const viewport = page.getViewport({ scale, rotation });
   const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('ไม่สามารถสร้าง Canvas Context ได้');
 
   canvas.width = Math.max(1, Math.floor(viewport.width));
   canvas.height = Math.max(1, Math.floor(viewport.height));
 
-  if (mimeType === 'image/jpeg') {
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-  }
-
   await page.render({
-    canvasContext: ctx,
-    viewport,
     canvas,
+    viewport,
+    background: '#ffffff',
   }).promise;
 
   const dataUrl = canvas.toDataURL(mimeType, quality);
@@ -79,23 +84,27 @@ export async function renderPdfJsPageToCanvas(
   pageNumber: number,
   canvas: HTMLCanvasElement,
   scale = 1.5,
+  rotationOffset = 0,
 ): Promise<{ width: number; height: number }> {
   const page = await pdfDoc.getPage(pageNumber);
-  const viewport = page.getViewport({ scale });
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('ไม่สามารถสร้าง Canvas Context ได้');
+  const rotation = (page.rotate + rotationOffset) % 360;
+  const viewport = page.getViewport({ scale, rotation });
 
-  canvas.width = Math.max(1, Math.floor(viewport.width));
-  canvas.height = Math.max(1, Math.floor(viewport.height));
-
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const tempCanvas = document.createElement('canvas');
+  tempCanvas.width = Math.max(1, Math.floor(viewport.width));
+  tempCanvas.height = Math.max(1, Math.floor(viewport.height));
 
   await page.render({
-    canvasContext: ctx,
+    canvas: tempCanvas,
     viewport,
-    canvas,
+    background: '#ffffff',
   }).promise;
+
+  canvas.width = tempCanvas.width;
+  canvas.height = tempCanvas.height;
+  const targetCtx = canvas.getContext('2d');
+  if (!targetCtx) throw new Error('ไม่สามารถสร้าง Canvas Context ได้');
+  targetCtx.drawImage(tempCanvas, 0, 0);
 
   return { width: canvas.width, height: canvas.height };
 }

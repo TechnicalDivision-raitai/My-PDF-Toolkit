@@ -89,6 +89,18 @@ export function TopBar({
         <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-700">
           <button
             type="button"
+            onClick={() => handlePickTool('pdf-reader')}
+            className={`transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeToolId === 'pdf-reader'
+                ? 'text-[#F05A3C] font-semibold'
+                : 'hover:text-[#F05A3C]'
+            }`}
+          >
+            เปิดอ่าน PDF
+          </button>
+
+          <button
+            type="button"
             onClick={() => handlePickTool('merge')}
             className={`transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeToolId === 'merge'
