@@ -216,6 +216,32 @@ export function ToolIcon({ id, name, className = 'w-10 h-10' }: ToolIconProps) {
         </svg>
       );
 
+    case 'scan-to-word':
+    case 'FileTextSparkles':
+      return (
+        <svg viewBox="0 0 40 40" fill="none" className={className} aria-hidden="true">
+          <rect x="5" y="5" width="20" height="22" rx="4" fill="#E3B317" />
+          <path
+            d="M10 12H20M10 16H20M10 20H16"
+            stroke="#FFFFFF"
+            strokeWidth="2.1"
+            strokeLinecap="round"
+          />
+          <rect x="15" y="15" width="20" height="20" rx="4.5" fill="#F8E7A2" stroke="#E3B317" strokeWidth="1.5" />
+          <text
+            x="25"
+            y="27.5"
+            textAnchor="middle"
+            fill="#9A7206"
+            fontSize="7.5"
+            fontWeight="700"
+            fontFamily="sans-serif"
+          >
+            DOC
+          </text>
+        </svg>
+      );
+
     // 3. Edit PDF — Plum / Royal Violet
     case 'rotate':
     case 'RotateCw':

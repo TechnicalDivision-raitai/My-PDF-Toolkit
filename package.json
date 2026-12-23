@@ -15,6 +15,7 @@
     "@tailwindcss/vite": "^4.3.3",
     "@types/sortablejs": "^1.15.9",
     "@vitejs/plugin-react": "^6.1.1",
+    "docx": "^9.19.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "jszip": "^3.10.2",

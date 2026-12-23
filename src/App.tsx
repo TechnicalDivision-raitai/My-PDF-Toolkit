@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { CategoryId, TOOLS, ToolId } from './types/tools';
 import { ToolNavigationContext } from './contexts/ToolNavigationContext';
+import { GeminiKeyProvider } from './contexts/GeminiKeyContext';
+import { ApiKeySettingsModal } from './components/ApiKeySettingsModal';
 import { TopBar } from './components/TopBar';
 import { Dashboard } from './components/Dashboard';
 import { OfflineBanner } from './components/OfflineBanner';
@@ -15,6 +17,7 @@ import { NupTool } from './components/tools/organize/NupTool';
 import { ScanToPdfTool } from './components/tools/organize/ScanToPdfTool';
 import { JpgToPdfTool } from './components/tools/convert/JpgToPdfTool';
 import { PdfToJpgTool } from './components/tools/convert/PdfToJpgTool';
+import { ScanToWordTool } from './components/tools/convert/ScanToWordTool';
 import { RotateTool } from './components/tools/edit/RotateTool';
 import { PageNumbersTool } from './components/tools/edit/PageNumbersTool';
 import { WatermarkTool } from './components/tools/edit/WatermarkTool';
@@ -79,6 +82,8 @@ export default function App() {
         return <JpgToPdfTool tool={activeTool} onBack={goBack} />;
       case 'pdf-to-jpg':
         return <PdfToJpgTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
+      case 'scan-to-word':
+        return <ScanToWordTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
       case 'rotate':
         return <RotateTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
       case 'page-numbers':
@@ -95,14 +100,15 @@ export default function App() {
   };
 
   return (
-    <ToolNavigationContext.Provider value={{ forwardFile: openTool }}>
-      <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
-        <TopBar
-          activeToolId={activeToolId}
-          onGoHome={() => navigateCategory('all')}
-          onSelectCategory={navigateCategory}
-          onSelectTool={(id) => openTool(id)}
-        />
+    <GeminiKeyProvider>
+      <ToolNavigationContext.Provider value={{ forwardFile: openTool }}>
+        <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+          <TopBar
+            activeToolId={activeToolId}
+            onGoHome={() => navigateCategory('all')}
+            onSelectCategory={navigateCategory}
+            onSelectTool={(id) => openTool(id)}
+          />
 
         {/* Main Content */}
         <main className="flex-1">
@@ -127,7 +133,9 @@ export default function App() {
           </div>
         </footer>
         <OfflineBanner />
+        <ApiKeySettingsModal />
       </div>
     </ToolNavigationContext.Provider>
+    </GeminiKeyProvider>
   );
 }

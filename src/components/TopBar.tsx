@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Menu, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Menu, Settings, X } from 'lucide-react';
 import { CATEGORIES, CategoryId, TOOLS, ToolId } from '../types/tools';
+import { useGeminiKey } from '../contexts/GeminiKeyContext';
 import { ToolIcon } from './ToolIcon';
-import { PWAInstallButton } from './PWAInstallButton';
 
 interface TopBarProps {
   activeToolId: ToolId | null;
@@ -20,6 +20,7 @@ export function TopBar({
   onSelectTool,
 }: TopBarProps) {
   const [openMenu, setOpenMenu] = useState<OpenMenu>('none');
+  const { hasKey, openSettings } = useGeminiKey();
   const headerRef = useRef<HTMLElement>(null);
   const closeTimerRef = useRef<number | null>(null);
 
@@ -153,7 +154,8 @@ export function TopBar({
               className={`inline-flex items-center gap-1 py-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 openMenu === 'convert' ||
                 activeToolId === 'jpg-to-pdf' ||
-                activeToolId === 'pdf-to-jpg'
+                activeToolId === 'pdf-to-jpg' ||
+                activeToolId === 'scan-to-word'
                   ? 'text-amber-600 font-semibold'
                   : 'hover:text-slate-900'
               }`}
@@ -228,7 +230,7 @@ export function TopBar({
           </div>
         </nav>
 
-        {/* Right: Clean personal utility header (no login/signup), back button only inside tool, mobile menu toggle */}
+        {/* Right: BYOK Gemini API Key button, back button inside tool, mobile menu toggle */}
         <div className="flex items-center gap-2 shrink-0 min-w-[40px] justify-end">
           {activeToolId && (
             <button
@@ -242,6 +244,31 @@ export function TopBar({
               กลับหน้าหลัก
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setOpenMenu('none');
+              openSettings();
+            }}
+            title={
+              hasKey
+                ? 'ตั้งค่า API Key (บันทึกคีย์ไว้แล้ว)'
+                : 'ตั้งค่า API Key (ยังไม่ได้ใส่คีย์)'
+            }
+            className="inline-flex items-center gap-2 px-3 py-1.5 text-xs sm:text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 hover:border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <span className="relative inline-flex items-center">
+              <Settings className="w-4 h-4 text-slate-600" />
+              <span
+                aria-hidden="true"
+                className={`absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full ring-2 ring-white ${
+                  hasKey ? 'bg-emerald-500' : 'bg-red-500'
+                }`}
+              />
+            </span>
+            <span className="hidden sm:inline">ตั้งค่า API Key</span>
+          </button>
 
           <button
             type="button"

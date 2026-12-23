@@ -11,6 +11,7 @@ export type ToolId =
   | 'scan-to-pdf'
   | 'jpg-to-pdf'
   | 'pdf-to-jpg'
+  | 'scan-to-word'
   | 'rotate'
   | 'page-numbers'
   | 'watermark'
@@ -223,6 +224,19 @@ export const TOOLS: ToolDefinition[] = [
       'กด "แปลงเป็นรูปภาพ" แล้วดาวน์โหลดทั้งหมดเป็น .ZIP หรือแยกรายภาพ',
     ],
     iconName: 'Images',
+  },
+  {
+    id: 'scan-to-word',
+    category: 'convert',
+    name: 'PDF สแกนเป็น Word (AI OCR)',
+    englishName: 'Scanned PDF to Word (AI OCR)',
+    description: 'ถอดข้อความภาษาไทยจากไฟล์ PDF สแกนด้วย Gemini AI แล้วส่งออกเป็นไฟล์ Word (.docx)',
+    guide: [
+      'ตั้งค่า Gemini API Key ของคุณที่มุมขวาบน (เก็บเฉพาะในเบราว์เซอร์ของคุณ)',
+      'อัปโหลดไฟล์ PDF สแกน เพื่อให้ AI อ่านและถอดข้อความภาษาไทยทีละหน้า',
+      'ตรวจสอบหรือแก้ไขคำผิดในกล่องข้อความ แล้วกด "ดาวน์โหลดไฟล์ Word (.docx)"',
+    ],
+    iconName: 'FileTextSparkles',
   },
 
   // 3. Edit PDF (6 tools)
