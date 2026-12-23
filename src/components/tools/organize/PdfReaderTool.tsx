@@ -7,12 +7,15 @@ import {
   ChevronUp,
   Download,
   FileText,
-  FolderOpen,
+  Loader2,
   Maximize2,
   PanelLeft,
+  Plus,
   Printer,
   RotateCw,
   ScrollText,
+  UploadCloud,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -30,12 +33,12 @@ import {
 import { FileDropzone } from '../../FileDropzone';
 import { ToolIcon } from '../../ToolIcon';
 import { ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
-import { useInitialFile } from '../../../hooks/useInitialFile';
 
 interface Props {
   tool: ToolDefinition;
   onBack: () => void;
   initialFile?: File | null;
+  initialFiles?: File[] | null;
   onForwardFile?: (targetToolId: ToolId, file: File) => void;
 }
 
@@ -47,35 +50,47 @@ interface PageSize {
   height: number;
 }
 
+interface ReaderTab {
+  id: string;
+  file: File;
+  bytes: Uint8Array;
+  pdfDoc: PdfJsDoc;
+  numPages: number;
+  currentPage: number;
+  thumbs: string[];
+  pageSizes: Record<number, PageSize>;
+  viewMode: ViewMode;
+  singleFitMode: FitMode;
+  singleCustomZoom: number;
+  scrollFitMode: FitMode;
+  scrollCustomZoom: number;
+  rotationOffset: number;
+}
+
 const FORWARDABLE_TOOLS = TOOLS.filter(
   (t) => t.id !== 'pdf-reader' && t.id !== 'scan-to-pdf' && t.id !== 'jpg-to-pdf',
 );
 
 const ZOOM_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5];
 
-export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Props) {
-  const [file, setFile] = useState<File | null>(null);
-  const [bytes, setBytes] = useState<Uint8Array | null>(null);
-  const [numPages, setNumPages] = useState(0);
-  const [currentPage, setCurrentPage] = useState(1);
+export function PdfReaderTool({
+  tool,
+  onBack,
+  initialFile,
+  initialFiles,
+  onForwardFile,
+}: Props) {
+  const [tabs, setTabs] = useState<ReaderTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [pageInput, setPageInput] = useState('1');
-  const [thumbs, setThumbs] = useState<string[]>([]);
-  const [pageSizes, setPageSizes] = useState<Record<number, PageSize>>({});
 
   // Collapsed by default for maximum reading area; can toggle via toolbar or edge tab
   const [showSidebar, setShowSidebar] = useState(false);
-
-  // Default: single-page mode with Fit-to-Window; Continuous mode uses user zoom
-  const [viewMode, setViewMode] = useState<ViewMode>('single');
-  const [singleFitMode, setSingleFitMode] = useState<FitMode>('fit-page');
-  const [singleCustomZoom, setSingleCustomZoom] = useState(1);
-  const [scrollFitMode, setScrollFitMode] = useState<FitMode>('custom');
-  const [scrollCustomZoom, setScrollCustomZoom] = useState(1);
-
-  const [rotationOffset, setRotationOffset] = useState(0);
   const [viewportSize, setViewportSize] = useState({ width: 960, height: 700 });
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isAddingTabs, setIsAddingTabs] = useState(false);
+  const [isDraggingOverReader, setIsDraggingOverReader] = useState(false);
   const [progress, setProgress] = useState(0);
   const [progressLabel, setProgressLabel] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -83,7 +98,10 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
   const [showForwardMenu, setShowForwardMenu] = useState(false);
   const [showZoomMenu, setShowZoomMenu] = useState(false);
 
-  const pdfJsRef = useRef<PdfJsDoc | null>(null);
+  const tabsRef = useRef<ReaderTab[]>([]);
+  tabsRef.current = tabs;
+
+  const addFileInputRef = useRef<HTMLInputElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const singleCanvasRef = useRef<HTMLCanvasElement>(null);
   const scrollCanvasRefs = useRef<Record<number, HTMLCanvasElement | null>>({});
@@ -92,29 +110,47 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
   const forwardMenuRef = useRef<HTMLDivElement>(null);
   const zoomMenuRef = useRef<HTMLDivElement>(null);
 
+  const handledSingleRef = useRef<File | null>(null);
+  const handledBatchRef = useRef<File[] | null>(null);
   const lastWheelTurnRef = useRef(0);
   const wheelDeltaAccRef = useRef(0);
   const programmaticScrollUntilRef = useRef(0);
 
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null,
+    [tabs, activeTabId],
+  );
+
+  const updateActiveTab = (updater: (tab: ReaderTab) => ReaderTab) => {
+    if (!activeTab) return;
+    const targetId = activeTab.id;
+    setTabs((prev) => prev.map((t) => (t.id === targetId ? updater(t) : t)));
+  };
+
+  // Cleanup all open pdf.js documents on unmount
   useEffect(() => {
     return () => {
-      void closePdfJsDocument(pdfJsRef.current);
+      tabsRef.current.forEach((t) => {
+        void closePdfJsDocument(t.pdfDoc);
+      });
     };
   }, []);
 
-  // Keep page input synced with currentPage
+  // Sync page number input when switching tabs or pages
   useEffect(() => {
-    setPageInput(String(currentPage));
-  }, [currentPage]);
+    if (activeTab) {
+      setPageInput(String(activeTab.currentPage));
+    }
+  }, [activeTab?.id, activeTab?.currentPage]);
 
   // Keep active thumbnail visible when sidebar is open
   useEffect(() => {
-    if (!showSidebar) return;
-    thumbButtonRefs.current[currentPage]?.scrollIntoView({
+    if (!showSidebar || !activeTab) return;
+    thumbButtonRefs.current[activeTab.currentPage]?.scrollIntoView({
       block: 'nearest',
       behavior: 'smooth',
     });
-  }, [currentPage, showSidebar]);
+  }, [activeTab?.id, activeTab?.currentPage, showSidebar]);
 
   // Close dropdowns on outside click / Escape
   useEffect(() => {
@@ -145,7 +181,7 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
   // Observe main reading viewport dimensions for crisp Fit-to-Window & Fit-to-Width sizing
   useEffect(() => {
     const el = viewportRef.current;
-    if (!el || !file) return;
+    if (!el || !activeTab) return;
 
     const updateSize = () => {
       setViewportSize({
@@ -158,62 +194,51 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
     const observer = new ResizeObserver(updateSize);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [file]);
+  }, [Boolean(activeTab)]);
 
-  const getRotatedPageSize = (pageNum: number): PageSize => {
-    const raw = pageSizes[pageNum] ?? { width: 595, height: 842 };
-    const quarterTurn = rotationOffset % 180 !== 0;
+  const getRotatedPageSize = (tab: ReaderTab, pageNum: number): PageSize => {
+    const raw = tab.pageSizes[pageNum] ?? { width: 595, height: 842 };
+    const quarterTurn = tab.rotationOffset % 180 !== 0;
     return quarterTurn ? { width: raw.height, height: raw.width } : raw;
   };
 
-  // Effective zoom for the active mode
+  // Effective zoom for the active tab & active mode
   const effectiveZoom = useMemo(() => {
-    const activePageSize = getRotatedPageSize(currentPage);
+    if (!activeTab) return 1;
+    const activePageSize = getRotatedPageSize(activeTab, activeTab.currentPage);
     const padX = 28;
     const padY = 24;
     const availW = Math.max(160, viewportSize.width - padX);
     const availH = Math.max(160, viewportSize.height - padY);
 
-    if (viewMode === 'single') {
-      if (singleFitMode === 'fit-page') {
+    if (activeTab.viewMode === 'single') {
+      if (activeTab.singleFitMode === 'fit-page') {
         return Math.max(
           0.2,
           Math.min(3.0, Math.min(availW / activePageSize.width, availH / activePageSize.height)),
         );
       }
-      if (singleFitMode === 'fit-width') {
+      if (activeTab.singleFitMode === 'fit-width') {
         return Math.max(0.2, Math.min(3.0, availW / activePageSize.width));
       }
-      return singleCustomZoom;
+      return activeTab.singleCustomZoom;
     }
 
-    if (scrollFitMode === 'fit-page') {
+    if (activeTab.scrollFitMode === 'fit-page') {
       return Math.max(
         0.2,
         Math.min(3.0, Math.min(availW / activePageSize.width, availH / activePageSize.height)),
       );
     }
-    if (scrollFitMode === 'fit-width') {
+    if (activeTab.scrollFitMode === 'fit-width') {
       return Math.max(0.2, Math.min(3.0, (availW - 12) / activePageSize.width));
     }
-    return scrollCustomZoom;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    viewMode,
-    singleFitMode,
-    singleCustomZoom,
-    scrollFitMode,
-    scrollCustomZoom,
-    viewportSize,
-    currentPage,
-    pageSizes,
-    rotationOffset,
-  ]);
+    return activeTab.scrollCustomZoom;
+  }, [activeTab, viewportSize]);
 
   // Render Single Page Mode cleanly at effectiveZoom
   useEffect(() => {
-    const doc = pdfJsRef.current;
-    if (!doc || !file || viewMode !== 'single') return;
+    if (!activeTab || activeTab.viewMode !== 'single') return;
 
     let cancelled = false;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -223,11 +248,11 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
       if (!canvas) return;
       try {
         const { width, height } = await renderPdfJsPageToCanvas(
-          doc,
-          currentPage,
+          activeTab.pdfDoc,
+          activeTab.currentPage,
           canvas,
           effectiveZoom * dpr,
-          rotationOffset,
+          activeTab.rotationOffset,
         );
         if (!cancelled) {
           canvas.style.width = `${Math.round(width / dpr)}px`;
@@ -244,23 +269,28 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
     return () => {
       cancelled = true;
     };
-  }, [file, viewMode, currentPage, effectiveZoom, rotationOffset]);
+  }, [
+    activeTab?.id,
+    activeTab?.viewMode,
+    activeTab?.currentPage,
+    activeTab?.rotationOffset,
+    effectiveZoom,
+  ]);
 
   // Render Continuous Scroll Mode pages (prioritize currentPage area, then rest)
   useEffect(() => {
-    const doc = pdfJsRef.current;
-    if (!doc || !file || viewMode !== 'scroll') return;
+    if (!activeTab || activeTab.viewMode !== 'scroll') return;
 
     let cancelled = false;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const startPage = activeTab.currentPage;
 
     const renderScrollPages = async () => {
-      // Order pages nearest to currentPage first so initial view & zoom feel instant
       const order: number[] = [];
-      for (let offset = 0; offset < doc.numPages; offset++) {
-        const forward = currentPage + offset;
-        const backward = currentPage - offset;
-        if (forward <= doc.numPages) order.push(forward);
+      for (let offset = 0; offset < activeTab.numPages; offset++) {
+        const forward = startPage + offset;
+        const backward = startPage - offset;
+        if (forward <= activeTab.numPages) order.push(forward);
         if (offset > 0 && backward >= 1) order.push(backward);
       }
 
@@ -270,11 +300,11 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
         if (!canvas) continue;
         try {
           const { width, height } = await renderPdfJsPageToCanvas(
-            doc,
+            activeTab.pdfDoc,
             p,
             canvas,
             effectiveZoom * dpr,
-            rotationOffset,
+            activeTab.rotationOffset,
           );
           if (!cancelled) {
             canvas.style.width = `${Math.round(width / dpr)}px`;
@@ -290,17 +320,36 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
     return () => {
       cancelled = true;
     };
-    // Intentionally omit currentPage so scrolling continuously doesn't re-render every page on page-number change
+  }, [activeTab?.id, activeTab?.viewMode, activeTab?.rotationOffset, effectiveZoom]);
+
+  // Reset or align scroll position when switching tabs
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || !activeTab) return;
+    if (activeTab.viewMode === 'single') {
+      el.scrollTop = 0;
+    } else if (activeTab.currentPage > 1) {
+      programmaticScrollUntilRef.current = performance.now() + 450;
+      scrollWrapperRefs.current[activeTab.currentPage]?.scrollIntoView({
+        behavior: 'auto',
+        block: 'start',
+      });
+    } else {
+      el.scrollTop = 0;
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [file, viewMode, effectiveZoom, rotationOffset]);
+  }, [activeTab?.id]);
 
   // Mouse wheel page-turning in Single-Page mode
   useEffect(() => {
     const el = viewportRef.current;
-    if (!el || !file || viewMode !== 'single') return;
+    if (!el || !activeTab || activeTab.viewMode !== 'single') return;
+
+    const tabId = activeTab.id;
+    const total = activeTab.numPages;
 
     const handleWheel = (e: WheelEvent) => {
-      if (numPages <= 1) return;
+      if (total <= 1) return;
 
       const canScrollVertically = el.scrollHeight > el.clientHeight + 4;
       if (canScrollVertically) {
@@ -322,24 +371,42 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
       wheelDeltaAccRef.current = 0;
       lastWheelTurnRef.current = now;
 
-      setCurrentPage((prev) => {
-        const next = Math.max(1, Math.min(numPages, prev + dir));
-        if (next !== prev) {
+      setTabs((prev) =>
+        prev.map((t) => {
+          if (t.id !== tabId) return t;
+          const next = Math.max(1, Math.min(t.numPages, t.currentPage + dir));
+          if (next === t.currentPage) return t;
           el.scrollTop = 0;
-        }
-        return next;
-      });
+          return { ...t, currentPage: next };
+        }),
+      );
     };
 
     el.addEventListener('wheel', handleWheel, { passive: false });
     return () => {
       el.removeEventListener('wheel', handleWheel);
     };
-  }, [file, viewMode, numPages]);
+  }, [activeTab?.id, activeTab?.viewMode, activeTab?.numPages]);
+
+  const handleJumpPage = (page: number) => {
+    if (!activeTab) return;
+    const clamped = Math.max(1, Math.min(activeTab.numPages, page));
+    updateActiveTab((t) => ({ ...t, currentPage: clamped }));
+
+    if (activeTab.viewMode === 'single') {
+      if (viewportRef.current) viewportRef.current.scrollTop = 0;
+    } else {
+      programmaticScrollUntilRef.current = performance.now() + 650;
+      scrollWrapperRefs.current[clamped]?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    }
+  };
 
   // Keyboard navigation (Arrow keys / PageUp / PageDown)
   useEffect(() => {
-    if (!file || numPages <= 1) return;
+    if (!activeTab || activeTab.numPages <= 1) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -352,95 +419,168 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
         return;
       }
 
-      if (e.key === 'PageDown' || e.key === 'ArrowRight' || (viewMode === 'single' && e.key === 'ArrowDown')) {
+      if (
+        e.key === 'PageDown' ||
+        e.key === 'ArrowRight' ||
+        (activeTab.viewMode === 'single' && e.key === 'ArrowDown')
+      ) {
         e.preventDefault();
-        handleJumpPage(currentPage + 1);
-      } else if (e.key === 'PageUp' || e.key === 'ArrowLeft' || (viewMode === 'single' && e.key === 'ArrowUp')) {
+        handleJumpPage(activeTab.currentPage + 1);
+      } else if (
+        e.key === 'PageUp' ||
+        e.key === 'ArrowLeft' ||
+        (activeTab.viewMode === 'single' && e.key === 'ArrowUp')
+      ) {
         e.preventDefault();
-        handleJumpPage(currentPage - 1);
+        handleJumpPage(activeTab.currentPage - 1);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [file, numPages, currentPage, viewMode]);
+  }, [activeTab?.id, activeTab?.numPages, activeTab?.currentPage, activeTab?.viewMode]);
 
-  const handleFile = async (files: File[]) => {
-    const f = files[0];
-    if (!f || (!f.name.toLowerCase().endsWith('.pdf') && f.type !== 'application/pdf')) {
+  const openFilesAsTabs = async (incomingFiles: File[]) => {
+    const validPdfs = incomingFiles.filter(
+      (f) => f.name.toLowerCase().endsWith('.pdf') || f.type === 'application/pdf',
+    );
+    if (validPdfs.length === 0) {
       setError('กรุณาเลือกไฟล์นามสกุล .pdf เท่านั้น');
       return;
     }
 
+    const hadTabsOpen = tabsRef.current.length > 0;
     setError(null);
-    setIsProcessing(true);
-    setProgress(10);
-    setProgressLabel('กำลังเปิดอ่านเอกสาร PDF...');
+    if (hadTabsOpen) {
+      setIsAddingTabs(true);
+    } else {
+      setIsProcessing(true);
+      setProgress(8);
+      setProgressLabel(
+        validPdfs.length > 1
+          ? `กำลังเปิดเอกสาร PDF ${validPdfs.length} ไฟล์...`
+          : 'กำลังเปิดอ่านเอกสาร PDF...',
+      );
+    }
+
+    const createdTabs: ReaderTab[] = [];
 
     try {
-      await closePdfJsDocument(pdfJsRef.current);
-      const data = await readFileAsBytes(f);
-      const doc = await loadPdfJsDocument(data);
-      pdfJsRef.current = doc;
+      for (let i = 0; i < validPdfs.length; i++) {
+        const f = validPdfs[i];
+        if (!hadTabsOpen) {
+          setProgressLabel(`กำลังเปิดไฟล์ (${i + 1}/${validPdfs.length}): ${f.name}`);
+        }
 
-      const total = doc.numPages;
-      const loadedThumbs: string[] = [];
-      const sizes: Record<number, PageSize> = {};
+        const data = await readFileAsBytes(f);
+        const doc = await loadPdfJsDocument(data);
 
-      for (let p = 1; p <= total; p++) {
-        const page = await doc.getPage(p);
-        const baseVp = page.getViewport({ scale: 1, rotation: page.rotate });
-        sizes[p] = { width: baseVp.width, height: baseVp.height };
+        const total = doc.numPages;
+        const loadedThumbs: string[] = [];
+        const sizes: Record<number, PageSize> = {};
 
-        const { dataUrl } = await renderPdfJsPageToDataUrl(doc, p, 0.42);
-        loadedThumbs.push(dataUrl);
-        setProgress(15 + (p / total) * 85);
+        for (let p = 1; p <= total; p++) {
+          const page = await doc.getPage(p);
+          const baseVp = page.getViewport({ scale: 1, rotation: page.rotate });
+          sizes[p] = { width: baseVp.width, height: baseVp.height };
+
+          const { dataUrl } = await renderPdfJsPageToDataUrl(doc, p, 0.42);
+          loadedThumbs.push(dataUrl);
+
+          if (!hadTabsOpen) {
+            const fileShare = 1 / validPdfs.length;
+            const overall = (i + p / total) * fileShare;
+            setProgress(10 + overall * 90);
+          }
+        }
+
+        createdTabs.push({
+          id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`,
+          file: f,
+          bytes: data,
+          pdfDoc: doc,
+          numPages: total,
+          currentPage: 1,
+          thumbs: loadedThumbs,
+          pageSizes: sizes,
+          viewMode: 'single',
+          singleFitMode: 'fit-page',
+          singleCustomZoom: 1,
+          scrollFitMode: 'custom',
+          scrollCustomZoom: 1,
+          rotationOffset: 0,
+        });
       }
 
-      setPageSizes(sizes);
-      setFile(f);
-      setBytes(data);
-      setNumPages(total);
-      setCurrentPage(1);
-      setRotationOffset(0);
-      setViewMode('single');
-      setSingleFitMode('fit-page');
-      setThumbs(loadedThumbs);
+      if (createdTabs.length > 0) {
+        setTabs((prev) => [...prev, ...createdTabs]);
+        setActiveTabId(createdTabs[0].id);
+      }
     } catch (err) {
+      createdTabs.forEach((t) => void closePdfJsDocument(t.pdfDoc));
       setError(err instanceof Error ? err.message : 'ไม่สามารถเปิดไฟล์ PDF ได้');
     } finally {
       setIsProcessing(false);
+      setIsAddingTabs(false);
     }
   };
 
-  useInitialFile(initialFile, handleFile);
-
-  const handleJumpPage = (page: number) => {
-    const clamped = Math.max(1, Math.min(numPages, page));
-    setCurrentPage(clamped);
-    if (viewMode === 'single') {
-      if (viewportRef.current) viewportRef.current.scrollTop = 0;
-    } else {
-      programmaticScrollUntilRef.current = performance.now() + 650;
-      scrollWrapperRefs.current[clamped]?.scrollIntoView({
-        behavior: 'smooth',
-        block: 'start',
-      });
+  // Load forwarded initialFile or OS launchQueue initialFiles into tabs
+  useEffect(() => {
+    if (initialFiles && initialFiles.length > 0 && handledBatchRef.current !== initialFiles) {
+      handledBatchRef.current = initialFiles;
+      void openFilesAsTabs(initialFiles);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialFiles]);
+
+  useEffect(() => {
+    if (initialFile && handledSingleRef.current !== initialFile) {
+      handledSingleRef.current = initialFile;
+      void openFilesAsTabs([initialFile]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialFile]);
+
+  const handleCloseTab = (tabId: string) => {
+    const closing = tabs.find((t) => t.id === tabId);
+    if (closing) {
+      void closePdfJsDocument(closing.pdfDoc);
+    }
+
+    const closingIdx = tabs.findIndex((t) => t.id === tabId);
+    const remaining = tabs.filter((t) => t.id !== tabId);
+    setTabs(remaining);
+
+    if (activeTab?.id === tabId) {
+      if (remaining.length === 0) {
+        setActiveTabId(null);
+      } else {
+        const nextIndex = Math.min(closingIdx, remaining.length - 1);
+        setActiveTabId(remaining[nextIndex].id);
+      }
+    }
+  };
+
+  const handleCloseAllTabs = () => {
+    tabs.forEach((t) => void closePdfJsDocument(t.pdfDoc));
+    setTabs([]);
+    setActiveTabId(null);
+    setError(null);
   };
 
   const handleViewportScroll = () => {
-    if (viewMode !== 'scroll' || !viewportRef.current) return;
+    if (!activeTab || activeTab.viewMode !== 'scroll' || !viewportRef.current) return;
     if (performance.now() < programmaticScrollUntilRef.current) return;
 
     const container = viewportRef.current;
     const targetY = container.scrollTop + container.clientHeight * 0.35;
 
-    let closestPage = currentPage;
+    let closestPage = activeTab.currentPage;
     let closestDist = Infinity;
 
-    for (let p = 1; p <= numPages; p++) {
+    for (let p = 1; p <= activeTab.numPages; p++) {
       const wrapper = scrollWrapperRefs.current[p];
       if (!wrapper) continue;
       const top = wrapper.offsetTop;
@@ -457,32 +597,36 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
       }
     }
 
-    if (closestPage !== currentPage) {
-      setCurrentPage(closestPage);
+    if (closestPage !== activeTab.currentPage) {
+      updateActiveTab((t) => ({ ...t, currentPage: closestPage }));
     }
   };
 
   const applyCustomZoom = (nextZoom: number) => {
+    if (!activeTab) return;
     const clamped = Math.max(0.25, Math.min(3.0, Number(nextZoom.toFixed(2))));
-    if (viewMode === 'single') {
-      setSingleFitMode('custom');
-      setSingleCustomZoom(clamped);
-    } else {
-      setScrollFitMode('custom');
-      setScrollCustomZoom(clamped);
-    }
+    updateActiveTab((t) =>
+      t.viewMode === 'single'
+        ? { ...t, singleFitMode: 'custom', singleCustomZoom: clamped }
+        : { ...t, scrollFitMode: 'custom', scrollCustomZoom: clamped },
+    );
   };
 
   const handleSelectMode = (mode: ViewMode) => {
-    if (mode === viewMode) return;
-    setViewMode(mode);
+    if (!activeTab || mode === activeTab.viewMode) return;
+    const pageToAlign = activeTab.currentPage;
+    updateActiveTab((t) => ({
+      ...t,
+      viewMode: mode,
+      singleFitMode: mode === 'single' ? 'fit-page' : t.singleFitMode,
+    }));
+
     if (mode === 'single') {
-      setSingleFitMode('fit-page');
       if (viewportRef.current) viewportRef.current.scrollTop = 0;
     } else {
       window.setTimeout(() => {
         programmaticScrollUntilRef.current = performance.now() + 500;
-        scrollWrapperRefs.current[currentPage]?.scrollIntoView({
+        scrollWrapperRefs.current[pageToAlign]?.scrollIntoView({
           behavior: 'auto',
           block: 'start',
         });
@@ -492,20 +636,21 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
 
   const handleSelectZoomOption = (option: FitMode | number) => {
     setShowZoomMenu(false);
+    if (!activeTab) return;
     if (typeof option === 'number') {
       applyCustomZoom(option);
       return;
     }
-    if (viewMode === 'single') {
-      setSingleFitMode(option);
-    } else {
-      setScrollFitMode(option);
-    }
+    updateActiveTab((t) =>
+      t.viewMode === 'single'
+        ? { ...t, singleFitMode: option }
+        : { ...t, scrollFitMode: option },
+    );
   };
 
   const handlePrint = () => {
-    if (!bytes) return;
-    const blob = new Blob([bytes.slice().buffer], { type: 'application/pdf' });
+    if (!activeTab) return;
+    const blob = new Blob([activeTab.bytes.slice().buffer], { type: 'application/pdf' });
     const url = URL.createObjectURL(blob);
     const iframe = document.createElement('iframe');
     iframe.style.display = 'none';
@@ -516,7 +661,7 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
         iframe.contentWindow?.focus();
         iframe.contentWindow?.print();
       } catch {
-        triggerDownload(bytes, file?.name || 'document.pdf', 'application/pdf');
+        triggerDownload(activeTab.bytes, activeTab.file.name || 'document.pdf', 'application/pdf');
       }
       setTimeout(() => {
         if (document.body.contains(iframe)) document.body.removeChild(iframe);
@@ -525,18 +670,7 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
     };
   };
 
-  const handleCloseFile = () => {
-    void closePdfJsDocument(pdfJsRef.current);
-    pdfJsRef.current = null;
-    setFile(null);
-    setBytes(null);
-    setThumbs([]);
-    setPageSizes({});
-    setNumPages(0);
-    setError(null);
-  };
-
-  if (!file) {
+  if (!activeTab) {
     return (
       <ToolWorkspaceLayout
         tool={tool}
@@ -550,22 +684,136 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
       >
         <FileDropzone
           accept=".pdf,application/pdf"
+          multiple
           category={tool.category}
-          title="ลากไฟล์ PDF มาวางที่นี่เพื่อเปิดอ่านเอกสาร"
-          subtitle="รองรับไฟล์ PDF ภาษาไทยและเอกสารสแกน แสดงผลเต็มหน้าจอและเลื่อนเมาส์อ่านได้สะดวก"
-          onFilesSelected={handleFile}
+          title="ลากไฟล์ PDF มาวางที่นี่เพื่อเปิดอ่านเอกสาร (เลือกได้หลายไฟล์พร้อมกัน)"
+          subtitle="รองรับการเปิดอ่านหลายไฟล์แบบแยกแท็บ แสดงผลเต็มหน้าจอและเลื่อนเมาส์อ่านได้สะดวก"
+          onFilesSelected={openFilesAsTabs}
         />
       </ToolWorkspaceLayout>
     );
   }
 
-  const activeFitMode = viewMode === 'single' ? singleFitMode : scrollFitMode;
+  const activeFitMode =
+    activeTab.viewMode === 'single' ? activeTab.singleFitMode : activeTab.scrollFitMode;
 
   return (
-    <div className="h-[calc(100vh-4rem)] w-full flex flex-col bg-[#70757c] overflow-hidden">
+    <div
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          setIsDraggingOverReader(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node)) {
+          setIsDraggingOverReader(false);
+        }
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          setIsDraggingOverReader(false);
+          void openFilesAsTabs(Array.from(e.dataTransfer.files));
+        }
+      }}
+      className="h-[calc(100vh-4rem)] w-full flex flex-col bg-[#70757c] overflow-hidden relative"
+    >
+      {/* Hidden input for adding more PDF tabs */}
+      <input
+        ref={addFileInputRef}
+        type="file"
+        accept=".pdf,application/pdf"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files ? Array.from(e.target.files) : [];
+          if (picked.length > 0) {
+            void openFilesAsTabs(picked);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {/* Document Tabs Strip (Multi-PDF Reading) */}
+      <div className="bg-[#e9ecef] border-b border-slate-300 px-2 pt-1.5 flex items-end gap-1 overflow-x-auto shrink-0">
+        {tabs.map((tab) => {
+          const isActive = tab.id === activeTab.id;
+          return (
+            <div
+              key={tab.id}
+              role="tab"
+              aria-selected={isActive}
+              tabIndex={0}
+              onClick={() => setActiveTabId(tab.id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setActiveTabId(tab.id);
+                }
+              }}
+              title={`${tab.file.name} (${tab.numPages} หน้า · ${formatFileSize(tab.file.size)})`}
+              className={`group flex items-center gap-1.5 pl-2.5 pr-1.5 py-1.5 text-xs rounded-t-lg border-t border-x transition-colors cursor-pointer shrink-0 select-none ${
+                isActive
+                  ? 'bg-[#f8f9fa] text-slate-900 border-slate-300 font-semibold -mb-px pb-[7px] z-10'
+                  : 'bg-[#dde1e6] hover:bg-[#e5e8ec] text-slate-600 border-transparent'
+              }`}
+            >
+              <FileText
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isActive ? 'text-[#F05A3C]' : 'text-slate-500'
+                }`}
+              />
+              <span className="truncate max-w-[140px] sm:max-w-[190px]">{tab.file.name}</span>
+              <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                {tab.numPages}น.
+              </span>
+              <button
+                type="button"
+                aria-label={`ปิด ${tab.file.name}`}
+                title={`ปิดแท็บ ${tab.file.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCloseTab(tab.id);
+                }}
+                className="p-0.5 rounded hover:bg-slate-300/70 text-slate-400 hover:text-slate-800 transition-colors cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          );
+        })}
+
+        <button
+          type="button"
+          onClick={() => addFileInputRef.current?.click()}
+          disabled={isAddingTabs}
+          title="เปิดไฟล์ PDF เพิ่มในแท็บใหม่"
+          className="inline-flex items-center gap-1 px-2.5 py-1.5 mb-0.5 text-xs font-medium text-slate-700 hover:text-slate-900 hover:bg-white/80 rounded-md transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+        >
+          {isAddingTabs ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#F05A3C]" />
+          ) : (
+            <Plus className="w-3.5 h-3.5 text-[#F05A3C]" />
+          )}
+          <span>{isAddingTabs ? 'กำลังเปิด...' : 'เปิดไฟล์เพิ่ม'}</span>
+        </button>
+
+        {tabs.length > 1 && (
+          <button
+            type="button"
+            onClick={handleCloseAllTabs}
+            title="ปิดแท็บทั้งหมด"
+            className="ml-auto px-2 py-1.5 mb-0.5 text-[11px] font-medium text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors shrink-0 cursor-pointer"
+          >
+            ปิดทั้งหมด
+          </button>
+        )}
+      </div>
+
       {/* Compact Adobe-Style Reader Toolbar */}
       <div className="bg-[#f8f9fa] border-b border-slate-300 px-2.5 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0 z-20">
-        {/* Left: Sidebar toggle + Filename + New file */}
+        {/* Left: Sidebar toggle + Active file summary */}
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
           <button
             type="button"
@@ -581,25 +829,9 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
             <span className="hidden lg:inline">สารบัญ</span>
           </button>
 
-          <div className="flex items-center gap-1.5 min-w-0 px-2 py-1 rounded-md bg-white border border-slate-200">
-            <FileText className="w-3.5 h-3.5 text-[#F05A3C] shrink-0" />
-            <span
-              title={`${file.name} (${formatFileSize(file.size)})`}
-              className="text-xs font-semibold text-slate-800 truncate max-w-[130px] sm:max-w-[210px]"
-            >
-              {file.name}
-            </span>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleCloseFile}
-            title="เปิดไฟล์ PDF อื่น"
-            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer"
-          >
-            <FolderOpen className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">เปลี่ยนไฟล์</span>
-          </button>
+          <span className="hidden md:inline text-xs font-mono text-slate-500 tabular-nums px-1">
+            {activeTab.numPages} หน้า · {formatFileSize(activeTab.file.size)}
+          </span>
         </div>
 
         {/* Center: Page Nav + Zoom + Reading Mode + Rotate */}
@@ -608,8 +840,8 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
           <div className="flex items-center gap-0.5 bg-white border border-slate-300 rounded-md px-1 py-0.5">
             <button
               type="button"
-              disabled={currentPage <= 1}
-              onClick={() => handleJumpPage(currentPage - 1)}
+              disabled={activeTab.currentPage <= 1}
+              onClick={() => handleJumpPage(activeTab.currentPage - 1)}
               className="p-1 text-slate-700 hover:bg-slate-100 disabled:opacity-30 rounded cursor-pointer"
               title="หน้าก่อนหน้า"
             >
@@ -617,8 +849,8 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
             </button>
             <button
               type="button"
-              disabled={currentPage >= numPages}
-              onClick={() => handleJumpPage(currentPage + 1)}
+              disabled={activeTab.currentPage >= activeTab.numPages}
+              onClick={() => handleJumpPage(activeTab.currentPage + 1)}
               className="p-1 text-slate-700 hover:bg-slate-100 disabled:opacity-30 rounded cursor-pointer"
               title="หน้าถัดไป"
             >
@@ -628,10 +860,10 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
               onSubmit={(e) => {
                 e.preventDefault();
                 const parsed = Number(pageInput);
-                if (Number.isFinite(parsed) && parsed >= 1 && parsed <= numPages) {
+                if (Number.isFinite(parsed) && parsed >= 1 && parsed <= activeTab.numPages) {
                   handleJumpPage(Math.floor(parsed));
                 } else {
-                  setPageInput(String(currentPage));
+                  setPageInput(String(activeTab.currentPage));
                 }
               }}
               className="flex items-center gap-1 px-1 text-xs font-mono text-slate-700"
@@ -644,20 +876,23 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
                 onChange={(e) => setPageInput(e.target.value)}
                 onBlur={() => {
                   const parsed = Number(pageInput);
-                  if (Number.isFinite(parsed) && parsed >= 1 && parsed <= numPages) {
+                  if (Number.isFinite(parsed) && parsed >= 1 && parsed <= activeTab.numPages) {
                     handleJumpPage(Math.floor(parsed));
                   } else {
-                    setPageInput(String(currentPage));
+                    setPageInput(String(activeTab.currentPage));
                   }
                 }}
                 className="w-9 text-center py-0.5 border border-slate-300 rounded text-xs font-mono bg-white focus:outline-none focus:border-[#F05A3C]"
               />
-              <span className="text-slate-500">/ {numPages}</span>
+              <span className="text-slate-500">/ {activeTab.numPages}</span>
             </form>
           </div>
 
           {/* Zoom Controls + Fit Dropdown */}
-          <div className="relative flex items-center bg-white border border-slate-300 rounded-md p-0.5" ref={zoomMenuRef}>
+          <div
+            className="relative flex items-center bg-white border border-slate-300 rounded-md p-0.5"
+            ref={zoomMenuRef}
+          >
             <button
               type="button"
               onClick={() => applyCustomZoom(effectiveZoom - 0.15)}
@@ -692,7 +927,9 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
                   type="button"
                   onClick={() => handleSelectZoomOption('fit-page')}
                   className={`w-full flex items-center justify-between px-3 py-1.5 text-left hover:bg-slate-50 cursor-pointer ${
-                    activeFitMode === 'fit-page' ? 'text-[#F05A3C] font-semibold bg-orange-50/70' : 'text-slate-700'
+                    activeFitMode === 'fit-page'
+                      ? 'text-[#F05A3C] font-semibold bg-orange-50/70'
+                      : 'text-slate-700'
                   }`}
                 >
                   <span>พอดีหน้าต่าง</span>
@@ -702,7 +939,9 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
                   type="button"
                   onClick={() => handleSelectZoomOption('fit-width')}
                   className={`w-full flex items-center justify-between px-3 py-1.5 text-left hover:bg-slate-50 cursor-pointer ${
-                    activeFitMode === 'fit-width' ? 'text-[#F05A3C] font-semibold bg-orange-50/70' : 'text-slate-700'
+                    activeFitMode === 'fit-width'
+                      ? 'text-[#F05A3C] font-semibold bg-orange-50/70'
+                      : 'text-slate-700'
                   }`}
                 >
                   <span>พอดีความกว้าง</span>
@@ -726,14 +965,14 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
             )}
           </div>
 
-          {/* Reading Mode Toggle: Single (Fit Window + Wheel Page Flip) vs Continuous Scroll */}
+          {/* Reading Mode Toggle */}
           <div className="inline-flex items-center bg-slate-200/70 p-0.5 rounded-md border border-slate-300">
             <button
               type="button"
               onClick={() => handleSelectMode('single')}
               title="โหมดทีละหน้า (พอดีหน้าต่าง และเลื่อนเมาส์เพื่อเปลี่ยนหน้า)"
               className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
-                viewMode === 'single'
+                activeTab.viewMode === 'single'
                   ? 'bg-white text-slate-900 shadow-2xs font-semibold'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -745,7 +984,7 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
               onClick={() => handleSelectMode('scroll')}
               title="โหมดอ่านต่อเนื่อง (แสดงตามขนาดย่อ/ขยาย พร้อมเลื่อนอ่านต่อเนื่อง)"
               className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
-                viewMode === 'scroll'
+                activeTab.viewMode === 'scroll'
                   ? 'bg-white text-slate-900 shadow-2xs font-semibold'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -757,7 +996,9 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
 
           <button
             type="button"
-            onClick={() => setRotationOffset((r) => (r + 90) % 360)}
+            onClick={() =>
+              updateActiveTab((t) => ({ ...t, rotationOffset: (t.rotationOffset + 90) % 360 }))
+            }
             title="หมุนมุมมอง 90°"
             className="p-1.5 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded-md cursor-pointer"
           >
@@ -779,7 +1020,9 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
 
           <button
             type="button"
-            onClick={() => bytes && triggerDownload(bytes, file.name, 'application/pdf')}
+            onClick={() =>
+              triggerDownload(activeTab.bytes, activeTab.file.name, 'application/pdf')
+            }
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold bg-[#F05A3C] hover:bg-[#e0482a] text-white rounded-md cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
@@ -787,7 +1030,10 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
           </button>
 
           {onForwardFile && (
-            <div className="relative flex items-center gap-1 pl-1 border-l border-slate-300" ref={forwardMenuRef}>
+            <div
+              className="relative flex items-center gap-1 pl-1 border-l border-slate-300"
+              ref={forwardMenuRef}
+            >
               <span className="hidden xl:inline text-xs font-medium text-slate-600 whitespace-nowrap">
                 ส่งต่อไฟล์ไปแก้ไข:
               </span>
@@ -825,7 +1071,7 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
                             type="button"
                             onClick={() => {
                               setShowForwardMenu(false);
-                              onForwardFile(targetTool.id, file);
+                              onForwardFile(targetTool.id, activeTab.file);
                             }}
                             className="w-full flex items-center gap-2.5 px-2.5 py-1.5 text-left text-xs sm:text-sm font-medium text-slate-700 hover:text-slate-900 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
                           >
@@ -847,7 +1093,7 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
         </div>
       </div>
 
-      {/* Inline error notice if rendering fails */}
+      {/* Inline error notice */}
       {error && (
         <div
           role="alert"
@@ -866,19 +1112,18 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
 
       {/* Main Reader Body: Collapsible Thumbnail Sidebar + Full-Height Dark-Backdrop Viewport */}
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
-        {/* Sidebar Thumbnails (สารบัญหน้า) */}
         {showSidebar && (
           <aside className="w-44 sm:w-52 bg-slate-100 border-r border-slate-300 overflow-y-auto p-2.5 space-y-2.5 shrink-0">
             <div className="px-1 py-0.5 text-[11px] font-semibold text-slate-500 flex items-center justify-between">
               <span>สารบัญหน้า</span>
-              <span className="font-mono">{numPages} หน้า</span>
+              <span className="font-mono">{activeTab.numPages} หน้า</span>
             </div>
-            {thumbs.map((src, idx) => {
+            {activeTab.thumbs.map((src, idx) => {
               const pageNum = idx + 1;
-              const active = pageNum === currentPage;
+              const active = pageNum === activeTab.currentPage;
               return (
                 <button
-                  key={pageNum}
+                  key={`${activeTab.id}-thumb-${pageNum}`}
                   ref={(el) => {
                     thumbButtonRefs.current[pageNum] = el;
                   }}
@@ -910,7 +1155,7 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
           </aside>
         )}
 
-        {/* Left Edge Toggle Handle (like Adobe Acrobat's collapsible rail) */}
+        {/* Left Edge Toggle Handle */}
         <button
           type="button"
           onClick={() => setShowSidebar((v) => !v)}
@@ -931,24 +1176,30 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
           onScroll={handleViewportScroll}
           className="flex-1 overflow-auto bg-[#70757c] relative"
         >
-          {viewMode === 'single' ? (
-            <div className="min-h-full min-w-full flex items-center justify-center p-3 sm:p-4">
+          {activeTab.viewMode === 'single' ? (
+            <div
+              key={`${activeTab.id}-single`}
+              className="min-h-full min-w-full flex items-center justify-center p-3 sm:p-4"
+            >
               <canvas
                 ref={singleCanvasRef}
                 className="bg-white shadow-[0_8px_28px_rgba(0,0,0,0.35)] block max-w-none"
               />
             </div>
           ) : (
-            <div className="min-h-full w-fit min-w-full flex flex-col items-center gap-4 py-4 px-4 mx-auto">
-              {Array.from({ length: numPages }).map((_, idx) => {
+            <div
+              key={`${activeTab.id}-scroll`}
+              className="min-h-full w-fit min-w-full flex flex-col items-center gap-4 py-4 px-4 mx-auto"
+            >
+              {Array.from({ length: activeTab.numPages }).map((_, idx) => {
                 const pageNum = idx + 1;
-                const rotated = getRotatedPageSize(pageNum);
+                const rotated = getRotatedPageSize(activeTab, pageNum);
                 const cssW = Math.max(1, Math.round(rotated.width * effectiveZoom));
                 const cssH = Math.max(1, Math.round(rotated.height * effectiveZoom));
 
                 return (
                   <div
-                    key={pageNum}
+                    key={`${activeTab.id}-p-${pageNum}`}
                     ref={(el) => {
                       scrollWrapperRefs.current[pageNum] = el;
                     }}
@@ -966,7 +1217,7 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
                       />
                     </div>
                     <span className="text-[11px] font-mono text-slate-200/90">
-                      หน้า {pageNum} / {numPages}
+                      หน้า {pageNum} / {activeTab.numPages}
                     </span>
                   </div>
                 );
@@ -975,6 +1226,19 @@ export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Prop
           )}
         </div>
       </div>
+
+      {/* Drag & drop overlay when dragging files over open reader */}
+      {isDraggingOverReader && (
+        <div className="absolute inset-0 z-50 bg-slate-900/60 backdrop-blur-[1px] flex items-center justify-center p-6 pointer-events-none">
+          <div className="bg-white border-2 border-dashed border-[#F05A3C] rounded-2xl px-8 py-6 shadow-2xl flex flex-col items-center gap-2 text-center">
+            <UploadCloud className="w-8 h-8 text-[#F05A3C]" />
+            <p className="text-sm sm:text-base font-bold text-slate-900">
+              วางไฟล์ PDF เพื่อเปิดอ่านในแท็บใหม่
+            </p>
+            <p className="text-xs text-slate-500">สามารถวางหลายไฟล์พร้อมกันได้</p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

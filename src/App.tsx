@@ -47,6 +47,7 @@ export default function App() {
   const [activeToolId, setActiveToolId] = useState<ToolId | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<CategoryId | 'all'>('all');
   const [forwardedFile, setForwardedFile] = useState<File | null>(null);
+  const [forwardedFiles, setForwardedFiles] = useState<File[] | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -59,18 +60,19 @@ export default function App() {
         if (!launchParams?.files || launchParams.files.length === 0) {
           return;
         }
-        const fileHandle = launchParams.files[0];
-        const file = await fileHandle.getFile();
+        const loaded = await Promise.all(launchParams.files.map((handle) => handle.getFile()));
+        const pdfFiles = loaded.filter(
+          (file) => file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'),
+        );
 
-        const isPdf =
-          file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-        if (!isPdf) {
+        if (pdfFiles.length === 0) {
           setLaunchError('ไม่สามารถเปิดไฟล์ได้ กรุณาเลือกไฟล์นามสกุล .pdf เท่านั้น');
           return;
         }
 
         setLaunchError(null);
-        setForwardedFile(file);
+        setForwardedFile(null);
+        setForwardedFiles(pdfFiles);
         setActiveToolId('pdf-reader');
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } catch (err) {
@@ -84,6 +86,7 @@ export default function App() {
 
   const navigateCategory = (cat: CategoryId | 'all') => {
     setForwardedFile(null);
+    setForwardedFiles(null);
     setActiveToolId(null);
     setSelectedCategory(cat);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -91,6 +94,7 @@ export default function App() {
 
   const openTool = (id: ToolId, initialFile?: File | null) => {
     setForwardedFile(initialFile ?? null);
+    setForwardedFiles(null);
     setActiveToolId(id);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -99,6 +103,7 @@ export default function App() {
     if (!activeTool) return null;
     const goBack = () => {
       setForwardedFile(null);
+      setForwardedFiles(null);
       setActiveToolId(null);
     };
 
@@ -109,6 +114,7 @@ export default function App() {
             tool={activeTool}
             onBack={goBack}
             initialFile={forwardedFile}
+            initialFiles={forwardedFiles}
             onForwardFile={(targetId, file) => openTool(targetId, file)}
           />
         );
