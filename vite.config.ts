@@ -19,6 +19,8 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'pdf-file-icon-16.png',
+          'pdf-file-icon-32.png',
           'pdf-file-icon-48.png',
           'pdf-file-icon-96.png',
           'pdf-file-icon-192.png',
@@ -59,34 +61,53 @@ export default defineConfig(() => {
           file_handlers: [
             {
               action: '/',
+              name: 'PDF Document',
+              launch_type: 'single-client',
               accept: {
                 'application/pdf': ['.pdf'],
               },
               icons: [
                 {
+                  src: '/pdf-file-icon-16.png',
+                  sizes: '16x16',
+                  type: 'image/png',
+                  purpose: 'any',
+                },
+                {
+                  src: '/pdf-file-icon-32.png',
+                  sizes: '32x32',
+                  type: 'image/png',
+                  purpose: 'any',
+                },
+                {
                   src: '/pdf-file-icon-48.png',
                   sizes: '48x48',
                   type: 'image/png',
+                  purpose: 'any',
                 },
                 {
                   src: '/pdf-file-icon-96.png',
                   sizes: '96x96',
                   type: 'image/png',
+                  purpose: 'any',
                 },
                 {
                   src: '/pdf-file-icon-192.png',
                   sizes: '192x192',
                   type: 'image/png',
+                  purpose: 'any',
                 },
                 {
                   src: '/pdf-file-icon-256.png',
                   sizes: '256x256',
                   type: 'image/png',
+                  purpose: 'any',
                 },
                 {
                   src: '/pdf-file-icon-512.png',
                   sizes: '512x512',
                   type: 'image/png',
+                  purpose: 'any',
                 },
               ],
             },
