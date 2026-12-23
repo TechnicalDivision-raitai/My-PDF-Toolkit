@@ -14,6 +14,7 @@ import {
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
+import { useInitialFile } from '../../../hooks/useInitialFile';
 
 interface RenderedImage {
   pageNumber: number;
@@ -24,9 +25,10 @@ interface RenderedImage {
 interface Props {
   tool: ToolDefinition;
   onBack: () => void;
+  initialFile?: File | null;
 }
 
-export function PdfToJpgTool({ tool, onBack }: Props) {
+export function PdfToJpgTool({ tool, onBack, initialFile }: Props) {
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [numPages, setNumPages] = useState(0);
@@ -70,6 +72,8 @@ export function PdfToJpgTool({ tool, onBack }: Props) {
       setIsProcessing(false);
     }
   };
+
+  useInitialFile(initialFile, handleFile);
 
   const handleConvert = async () => {
     if (!bytes || !file) return;

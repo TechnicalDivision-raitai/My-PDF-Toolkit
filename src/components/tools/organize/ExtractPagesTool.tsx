@@ -13,6 +13,7 @@ import {
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
+import { useInitialFile } from '../../../hooks/useInitialFile';
 
 interface PagePreview {
   pageNumber: number;
@@ -22,9 +23,10 @@ interface PagePreview {
 interface Props {
   tool: ToolDefinition;
   onBack: () => void;
+  initialFile?: File | null;
 }
 
-export function ExtractPagesTool({ tool, onBack }: Props) {
+export function ExtractPagesTool({ tool, onBack, initialFile }: Props) {
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [pages, setPages] = useState<PagePreview[]>([]);
@@ -72,6 +74,8 @@ export function ExtractPagesTool({ tool, onBack }: Props) {
       setIsProcessing(false);
     }
   };
+
+  useInitialFile(initialFile, handleFile);
 
   const togglePage = (pageNumber: number) => {
     setSelected((prev) => {

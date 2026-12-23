@@ -12,6 +12,7 @@ import {
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
+import { useInitialFile } from '../../../hooks/useInitialFile';
 
 interface PageRotationItem {
   pageNumber: number;
@@ -22,9 +23,10 @@ interface PageRotationItem {
 interface Props {
   tool: ToolDefinition;
   onBack: () => void;
+  initialFile?: File | null;
 }
 
-export function RotateTool({ tool, onBack }: Props) {
+export function RotateTool({ tool, onBack, initialFile }: Props) {
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [pages, setPages] = useState<PageRotationItem[]>([]);
@@ -68,6 +70,8 @@ export function RotateTool({ tool, onBack }: Props) {
       setIsProcessing(false);
     }
   };
+
+  useInitialFile(initialFile, handleFile);
 
   const rotateAll = (delta: number) => {
     setPages((prev) =>

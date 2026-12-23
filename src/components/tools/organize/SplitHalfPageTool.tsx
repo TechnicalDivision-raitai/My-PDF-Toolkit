@@ -12,13 +12,15 @@ import {
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
+import { useInitialFile } from '../../../hooks/useInitialFile';
 
 interface Props {
   tool: ToolDefinition;
   onBack: () => void;
+  initialFile?: File | null;
 }
 
-export function SplitHalfPageTool({ tool, onBack }: Props) {
+export function SplitHalfPageTool({ tool, onBack, initialFile }: Props) {
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [numPages, setNumPages] = useState(0);
@@ -64,6 +66,8 @@ export function SplitHalfPageTool({ tool, onBack }: Props) {
       setIsProcessing(false);
     }
   };
+
+  useInitialFile(initialFile, handleFile);
 
   const handleSplitHalf = async () => {
     if (!bytes || !file) return;

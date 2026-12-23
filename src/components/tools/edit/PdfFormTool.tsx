@@ -21,6 +21,7 @@ import {
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
+import { useInitialFile } from '../../../hooks/useInitialFile';
 
 interface FormFieldItem {
   name: string;
@@ -32,9 +33,10 @@ interface FormFieldItem {
 interface Props {
   tool: ToolDefinition;
   onBack: () => void;
+  initialFile?: File | null;
 }
 
-export function PdfFormTool({ tool, onBack }: Props) {
+export function PdfFormTool({ tool, onBack, initialFile }: Props) {
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [previewSrc, setPreviewSrc] = useState<string | null>(null);
@@ -117,6 +119,8 @@ export function PdfFormTool({ tool, onBack }: Props) {
     const data = await readFileAsBytes(f);
     await inspectPdfBytes(data, f);
   };
+
+  useInitialFile(initialFile, handleFile);
 
   const createSampleFormPdf = async () => {
     setError(null);

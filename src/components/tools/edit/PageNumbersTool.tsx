@@ -12,6 +12,7 @@ import {
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
+import { useInitialFile } from '../../../hooks/useInitialFile';
 
 type PositionKey =
   | 'top-left'
@@ -26,6 +27,7 @@ type NumberFormat = 'simple' | 'slash' | 'thai' | 'dash';
 interface Props {
   tool: ToolDefinition;
   onBack: () => void;
+  initialFile?: File | null;
 }
 
 function formatPageLabel(num: number, total: number, format: NumberFormat): string {
@@ -41,7 +43,7 @@ function formatPageLabel(num: number, total: number, format: NumberFormat): stri
   }
 }
 
-export function PageNumbersTool({ tool, onBack }: Props) {
+export function PageNumbersTool({ tool, onBack, initialFile }: Props) {
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [numPages, setNumPages] = useState(0);
@@ -91,6 +93,8 @@ export function PageNumbersTool({ tool, onBack }: Props) {
       setIsProcessing(false);
     }
   };
+
+  useInitialFile(initialFile, handleFile);
 
   const handleApply = async () => {
     if (!bytes || !file) return;

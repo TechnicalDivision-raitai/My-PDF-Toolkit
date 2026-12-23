@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowRight,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -11,7 +13,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { ToolDefinition } from '../../../types/tools';
+import { CATEGORIES, CategoryId, TOOLS, ToolDefinition, ToolId } from '../../../types/tools';
 import {
   closePdfJsDocument,
   formatFileSize,
@@ -23,14 +25,22 @@ import {
   triggerDownload,
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
+import { ToolIcon } from '../../ToolIcon';
 import { ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
+import { useInitialFile } from '../../../hooks/useInitialFile';
 
 interface Props {
   tool: ToolDefinition;
   onBack: () => void;
+  initialFile?: File | null;
+  onForwardFile?: (targetToolId: ToolId, file: File) => void;
 }
 
-export function PdfReaderTool({ tool, onBack }: Props) {
+const FORWARDABLE_TOOLS = TOOLS.filter(
+  (t) => t.id !== 'pdf-reader' && t.id !== 'scan-to-pdf' && t.id !== 'jpg-to-pdf',
+);
+
+export function PdfReaderTool({ tool, onBack, initialFile, onForwardFile }: Props) {
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [numPages, setNumPages] = useState(0);
@@ -46,15 +56,36 @@ export function PdfReaderTool({ tool, onBack }: Props) {
   const [progressLabel, setProgressLabel] = useState('');
   const [error, setError] = useState<string | null>(null);
 
+  const [showForwardMenu, setShowForwardMenu] = useState(false);
+
   const pdfJsRef = useRef<PdfJsDoc | null>(null);
   const singleCanvasRef = useRef<HTMLCanvasElement>(null);
   const scrollCanvasRefs = useRef<Record<number, HTMLCanvasElement | null>>({});
+  const forwardMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     return () => {
       void closePdfJsDocument(pdfJsRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!showForwardMenu) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (forwardMenuRef.current && !forwardMenuRef.current.contains(e.target as Node)) {
+        setShowForwardMenu(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowForwardMenu(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [showForwardMenu]);
 
   // Render single page when currentPage, zoom, rotationOffset, or viewMode changes
   useEffect(() => {
@@ -159,6 +190,8 @@ export function PdfReaderTool({ tool, onBack }: Props) {
     }
   };
 
+  useInitialFile(initialFile, handleFile);
+
   const handleJumpPage = (page: number) => {
     const clamped = Math.max(1, Math.min(numPages, page));
     setCurrentPage(clamped);
@@ -223,9 +256,9 @@ export function PdfReaderTool({ tool, onBack }: Props) {
           onFilesSelected={handleFile}
         />
       ) : (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
+        <div className="bg-white border border-slate-200 rounded-xl shadow-xs">
           {/* Reader Control Toolbar */}
-          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 rounded-t-xl flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <button
                 type="button"
@@ -347,11 +380,72 @@ export function PdfReaderTool({ tool, onBack }: Props) {
                 <Download className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">ดาวน์โหลด</span>
               </button>
+
+              {onForwardFile && (
+                <div className="relative flex items-center gap-1.5 pl-1 border-l border-slate-200" ref={forwardMenuRef}>
+                  <span className="hidden xl:inline text-xs font-semibold text-slate-600 whitespace-nowrap">
+                    ส่งต่อไฟล์ไปแก้ไข:
+                  </span>
+                  <button
+                    type="button"
+                    aria-expanded={showForwardMenu}
+                    onClick={() => setShowForwardMenu((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                      showForwardMenu
+                        ? 'bg-orange-50 text-[#F05A3C] border-orange-200'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100 hover:border-slate-300'
+                    }`}
+                  >
+                    <ArrowRight className="w-3.5 h-3.5 text-[#F05A3C]" />
+                    <span className="xl:hidden">ส่งต่อไฟล์ไปแก้ไข</span>
+                    <span className="hidden xl:inline">เลือกเครื่องมือ</span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform ${
+                        showForwardMenu ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {showForwardMenu && (
+                    <div className="absolute right-0 top-full mt-2 w-64 max-h-80 overflow-y-auto bg-white border border-slate-200 rounded-xl shadow-xl py-2 z-30">
+                      {(['organize', 'convert', 'edit'] as CategoryId[]).map((catId) => {
+                        const catTools = FORWARDABLE_TOOLS.filter((t) => t.category === catId);
+                        if (catTools.length === 0) return null;
+                        return (
+                          <div key={catId} className="px-2 py-1">
+                            <p className="px-2 py-1 text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
+                              {CATEGORIES[catId].title}
+                            </p>
+                            {catTools.map((targetTool) => (
+                              <button
+                                key={targetTool.id}
+                                type="button"
+                                onClick={() => {
+                                  setShowForwardMenu(false);
+                                  onForwardFile(targetTool.id, file);
+                                }}
+                                className="w-full flex items-center gap-2.5 px-2.5 py-1.5 text-left text-xs sm:text-sm font-medium text-slate-700 hover:text-slate-900 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+                              >
+                                <ToolIcon
+                                  id={targetTool.id}
+                                  name={targetTool.iconName}
+                                  className="w-[18px] h-[18px] shrink-0"
+                                />
+                                <span className="truncate">{targetTool.name}</span>
+                              </button>
+                            ))}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
           {/* Reader Body */}
-          <div className="flex h-[72vh] min-h-[500px] bg-slate-200/70">
+          <div className="flex h-[72vh] min-h-[500px] bg-slate-200/70 rounded-b-xl overflow-hidden">
             {/* Sidebar Thumbnails */}
             {showSidebar && (
               <aside className="w-44 sm:w-52 bg-slate-50 border-r border-slate-200 overflow-y-auto p-3 space-y-3 shrink-0">

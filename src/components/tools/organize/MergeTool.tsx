@@ -13,6 +13,7 @@ import {
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
+import { useInitialFile } from '../../../hooks/useInitialFile';
 
 interface MergeFileItem {
   id: string;
@@ -25,9 +26,10 @@ interface MergeFileItem {
 interface Props {
   tool: ToolDefinition;
   onBack: () => void;
+  initialFile?: File | null;
 }
 
-export function MergeTool({ tool, onBack }: Props) {
+export function MergeTool({ tool, onBack, initialFile }: Props) {
   const [items, setItems] = useState<MergeFileItem[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -98,6 +100,8 @@ export function MergeTool({ tool, onBack }: Props) {
       setIsProcessing(false);
     }
   };
+
+  useInitialFile(initialFile, handleAddFiles);
 
   const moveItem = (index: number, delta: number) => {
     const target = index + delta;

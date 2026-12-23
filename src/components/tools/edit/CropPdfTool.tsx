@@ -1,29 +1,40 @@
-import { useState } from 'react';
-import { Crop } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, Crop } from 'lucide-react';
 import { ToolDefinition } from '../../../types/tools';
 import {
   closePdfJsDocument,
   loadPdfJsDocument,
   loadPdfLibDocument,
+  PdfJsDoc,
   readFileAsBytes,
   renderPdfJsPageToDataUrl,
   stripExtension,
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
+import { useInitialFile } from '../../../hooks/useInitialFile';
 
 interface Props {
   tool: ToolDefinition;
   onBack: () => void;
+  initialFile?: File | null;
+}
+
+interface CachedPreview {
+  dataUrl: string;
+  wMm: number;
+  hMm: number;
 }
 
 const PT_PER_MM = 2.83464567;
 
-export function CropPdfTool({ tool, onBack }: Props) {
+export function CropPdfTool({ tool, onBack, initialFile }: Props) {
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [numPages, setNumPages] = useState(0);
+  const [previewPage, setPreviewPage] = useState(1);
   const [previewSrc, setPreviewSrc] = useState<string | null>(null);
+  const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const [pageSizeMm, setPageSizeMm] = useState<{ w: number; h: number }>({ w: 210, h: 297 });
 
   const [topMm, setTopMm] = useState(10);
@@ -32,12 +43,67 @@ export function CropPdfTool({ tool, onBack }: Props) {
   const [rightMm, setRightMm] = useState(10);
   const [applyToAll, setApplyToAll] = useState(true);
   const [targetPage, setTargetPage] = useState(1);
+  const [targetPageInput, setTargetPageInput] = useState('1');
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
   const [progressLabel, setProgressLabel] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ProcessedResult | null>(null);
+
+  const pdfJsRef = useRef<PdfJsDoc | null>(null);
+  const previewCacheRef = useRef<Map<number, CachedPreview>>(new Map());
+  const renderRequestIdRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      void closePdfJsDocument(pdfJsRef.current);
+      pdfJsRef.current = null;
+    };
+  }, []);
+
+  const renderPagePreview = useCallback(async (pageNum: number, docOverride?: PdfJsDoc) => {
+    const doc = docOverride ?? pdfJsRef.current;
+    if (!doc) return;
+
+    const clampedPage = Math.max(1, Math.min(doc.numPages, pageNum));
+    const reqId = ++renderRequestIdRef.current;
+    setPreviewPage(clampedPage);
+
+    const cached = previewCacheRef.current.get(clampedPage);
+    if (cached) {
+      setPreviewSrc(cached.dataUrl);
+      setPageSizeMm({ w: cached.wMm, h: cached.hMm });
+      setIsPreviewLoading(false);
+      return;
+    }
+
+    setIsPreviewLoading(true);
+    try {
+      const page = await doc.getPage(clampedPage);
+      const vp = page.getViewport({ scale: 1 });
+      const { dataUrl } = await renderPdfJsPageToDataUrl(doc, clampedPage, 0.95);
+      const info: CachedPreview = {
+        dataUrl,
+        wMm: Math.round(vp.width / PT_PER_MM),
+        hMm: Math.round(vp.height / PT_PER_MM),
+      };
+      previewCacheRef.current.set(clampedPage, info);
+
+      if (reqId === renderRequestIdRef.current) {
+        setPreviewSrc(info.dataUrl);
+        setPageSizeMm({ w: info.wMm, h: info.hMm });
+      }
+    } catch (err) {
+      if (reqId === renderRequestIdRef.current) {
+        setError(err instanceof Error ? err.message : 'ไม่สามารถแสดงตัวอย่างหน้า PDF ได้');
+      }
+    } finally {
+      if (reqId === renderRequestIdRef.current) {
+        setIsPreviewLoading(false);
+      }
+    }
+  }, []);
 
   const handleFile = async (files: File[]) => {
     const f = files[0];
@@ -53,23 +119,22 @@ export function CropPdfTool({ tool, onBack }: Props) {
     setProgressLabel('กำลังอ่านขนาดหน้าและภาพตัวอย่าง...');
 
     try {
+      await closePdfJsDocument(pdfJsRef.current);
+      pdfJsRef.current = null;
+      previewCacheRef.current.clear();
+
       const data = await readFileAsBytes(f);
       const pdfJsDoc = await loadPdfJsDocument(data);
-      const firstPage = await pdfJsDoc.getPage(1);
-      const vp = firstPage.getViewport({ scale: 1 });
-      const { dataUrl } = await renderPdfJsPageToDataUrl(pdfJsDoc, 1, 0.85);
-      const total = pdfJsDoc.numPages;
-      await closePdfJsDocument(pdfJsDoc);
+      pdfJsRef.current = pdfJsDoc;
 
+      const total = pdfJsDoc.numPages;
       setFile(f);
       setBytes(data);
       setNumPages(total);
-      setPreviewSrc(dataUrl);
-      setPageSizeMm({
-        w: Math.round(vp.width / PT_PER_MM),
-        h: Math.round(vp.height / PT_PER_MM),
-      });
       setTargetPage(1);
+      setTargetPageInput('1');
+
+      await renderPagePreview(1, pdfJsDoc);
       setProgress(100);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ไม่สามารถอ่านไฟล์ PDF ได้');
@@ -78,12 +143,56 @@ export function CropPdfTool({ tool, onBack }: Props) {
     }
   };
 
+  useInitialFile(initialFile, handleFile);
+
+  const handleReset = () => {
+    renderRequestIdRef.current += 1;
+    void closePdfJsDocument(pdfJsRef.current);
+    pdfJsRef.current = null;
+    previewCacheRef.current.clear();
+    setFile(null);
+    setBytes(null);
+    setNumPages(0);
+    setPreviewPage(1);
+    setPreviewSrc(null);
+    setTargetPage(1);
+    setTargetPageInput('1');
+    setResult(null);
+    setError(null);
+  };
+
+  const handleSelectPreviewPage = (nextPage: number) => {
+    if (numPages < 1) return;
+    const clamped = Math.max(1, Math.min(numPages, nextPage));
+    if (!applyToAll) {
+      setTargetPage(clamped);
+      setTargetPageInput(String(clamped));
+    }
+    void renderPagePreview(clamped);
+  };
+
+  const handleTargetPageChange = (raw: string) => {
+    setTargetPageInput(raw);
+    const parsed = Number(raw);
+    if (raw.trim() !== '' && Number.isInteger(parsed) && parsed >= 1 && parsed <= numPages) {
+      setTargetPage(parsed);
+      void renderPagePreview(parsed);
+    }
+  };
+
+  const commitTargetPageInput = () => {
+    const parsed = Number(targetPageInput);
+    const clamped =
+      targetPageInput.trim() !== '' && Number.isFinite(parsed)
+        ? Math.max(1, Math.min(numPages, Math.round(parsed)))
+        : targetPage;
+    setTargetPage(clamped);
+    setTargetPageInput(String(clamped));
+    void renderPagePreview(clamped);
+  };
+
   const handleCrop = async () => {
     if (!bytes || !file) return;
-    if (leftMm + rightMm >= pageSizeMm.w - 5 || topMm + bottomMm >= pageSizeMm.h - 5) {
-      setError('ระยะครอบตัดรวมกันเกินขนาดหน้ากระดาษ กรุณาลดค่าขอบลง');
-      return;
-    }
 
     setError(null);
     setResult(null);
@@ -100,16 +209,53 @@ export function CropPdfTool({ tool, onBack }: Props) {
       const leftPt = leftMm * PT_PER_MM;
       const rightPt = rightMm * PT_PER_MM;
 
-      pages.forEach((page, idx) => {
-        if (!applyToAll && idx + 1 !== targetPage) return;
+      for (let idx = 0; idx < pages.length; idx++) {
+        if (!applyToAll && idx + 1 !== targetPage) continue;
+        const page = pages[idx];
         const box = page.getCropBox();
-        const newX = box.x + leftPt;
-        const newY = box.y + bottomPt;
-        const newW = Math.max(20, box.width - leftPt - rightPt);
-        const newH = Math.max(20, box.height - topPt - bottomPt);
-        page.setCropBox(newX, newY, newW, newH);
-        page.setMediaBox(newX, newY, newW, newH);
-      });
+        const rotation = ((page.getRotation().angle % 360) + 360) % 360;
+        const visW = rotation === 90 || rotation === 270 ? box.height : box.width;
+        const visH = rotation === 90 || rotation === 270 ? box.width : box.height;
+
+        if (leftPt + rightPt >= visW - 10 || topPt + bottomPt >= visH - 10) {
+          throw new Error(
+            `ระยะครอบตัดรวมกันเกินขนาดหน้ากระดาษในหน้า ${idx + 1} (${Math.round(visW / PT_PER_MM)} × ${Math.round(visH / PT_PER_MM)} มม.) กรุณาลดค่าขอบลง`
+          );
+        }
+
+        let newX = box.x;
+        let newY = box.y;
+        let newW = box.width;
+        let newH = box.height;
+
+        if (rotation === 0) {
+          newX = box.x + leftPt;
+          newY = box.y + bottomPt;
+          newW = box.width - leftPt - rightPt;
+          newH = box.height - topPt - bottomPt;
+        } else if (rotation === 90) {
+          newX = box.x + topPt;
+          newY = box.y + leftPt;
+          newW = box.width - topPt - bottomPt;
+          newH = box.height - leftPt - rightPt;
+        } else if (rotation === 180) {
+          newX = box.x + rightPt;
+          newY = box.y + topPt;
+          newW = box.width - leftPt - rightPt;
+          newH = box.height - topPt - bottomPt;
+        } else {
+          // 270 degrees clockwise
+          newX = box.x + bottomPt;
+          newY = box.y + rightPt;
+          newW = box.width - topPt - bottomPt;
+          newH = box.height - leftPt - rightPt;
+        }
+
+        const safeW = Math.max(20, newW);
+        const safeH = Math.max(20, newH);
+        page.setCropBox(newX, newY, safeW, safeH);
+        page.setMediaBox(newX, newY, safeW, safeH);
+      }
 
       setProgress(85);
       const outBytes = await pdfDoc.save();
@@ -130,10 +276,13 @@ export function CropPdfTool({ tool, onBack }: Props) {
     }
   };
 
-  const topPct = Math.min(45, (topMm / pageSizeMm.h) * 100);
-  const bottomPct = Math.min(45, (bottomMm / pageSizeMm.h) * 100);
-  const leftPct = Math.min(45, (leftMm / pageSizeMm.w) * 100);
-  const rightPct = Math.min(45, (rightMm / pageSizeMm.w) * 100);
+  const isLandscape = pageSizeMm.w > pageSizeMm.h;
+  const topPct = Math.min(48, (topMm / pageSizeMm.h) * 100);
+  const bottomPct = Math.min(48, (bottomMm / pageSizeMm.h) * 100);
+  const leftPct = Math.min(48, (leftMm / pageSizeMm.w) * 100);
+  const rightPct = Math.min(48, (rightMm / pageSizeMm.w) * 100);
+  const hasMarginWarning =
+    leftMm + rightMm >= pageSizeMm.w - 5 || topMm + bottomMm >= pageSizeMm.h - 5;
 
   return (
     <ToolWorkspaceLayout
@@ -145,17 +294,7 @@ export function CropPdfTool({ tool, onBack }: Props) {
       error={error}
       onDismissError={() => setError(null)}
       result={result}
-      onReset={
-        file
-          ? () => {
-              setFile(null);
-              setBytes(null);
-              setPreviewSrc(null);
-              setResult(null);
-              setError(null);
-            }
-          : undefined
-      }
+      onReset={file ? handleReset : undefined}
     >
       {!file ? (
         <FileDropzone
@@ -168,22 +307,66 @@ export function CropPdfTool({ tool, onBack }: Props) {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Interactive Crop Box Preview */}
           <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-5">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <h2 className="text-sm font-semibold text-slate-900">
                 ตัวอย่างพื้นที่ที่จะเก็บไว้ (กรอบเส้นประ)
               </h2>
               <span className="text-xs font-mono text-slate-500 tabular-nums">
-                ขนาดเดิม {pageSizeMm.w} × {pageSizeMm.h} มม.
+                ขนาดเดิม {pageSizeMm.w} × {pageSizeMm.h} มม. ({isLandscape ? 'แนวนอน' : 'แนวตั้ง'})
               </span>
             </div>
 
-            <div className="bg-slate-100 rounded-xl p-5 flex justify-center border border-slate-200">
+            {numPages > 1 && (
+              <div className="flex items-center justify-between gap-2 mb-3 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+                <button
+                  type="button"
+                  disabled={previewPage <= 1 || isPreviewLoading}
+                  onClick={() => handleSelectPreviewPage(previewPage - 1)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>ก่อนหน้า</span>
+                </button>
+
+                <div className="flex items-center gap-1.5 text-xs text-slate-700">
+                  <span>หน้า</span>
+                  <select
+                    aria-label="เลือกหน้าที่ต้องการดูตัวอย่าง"
+                    value={previewPage}
+                    disabled={isPreviewLoading}
+                    onChange={(e) => handleSelectPreviewPage(Number(e.target.value))}
+                    className="px-2 py-1 text-xs font-mono font-semibold text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-violet-500"
+                  >
+                    {Array.from({ length: numPages }, (_, i) => i + 1).map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="font-mono text-slate-500 tabular-nums">/ {numPages}</span>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={previewPage >= numPages || isPreviewLoading}
+                  onClick={() => handleSelectPreviewPage(previewPage + 1)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <span>ถัดไป</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="bg-slate-100 rounded-xl p-5 flex justify-center items-center border border-slate-200 min-h-[280px]">
               {previewSrc && (
-                <div className="relative inline-block bg-white shadow-sm overflow-hidden">
+                <div className="relative inline-block max-w-full bg-white shadow-sm overflow-hidden">
                   <img
                     src={previewSrc}
-                    alt="ตัวอย่างการครอบตัด"
-                    className="max-h-[440px] w-auto object-contain block"
+                    alt={`ตัวอย่างการครอบตัดหน้า ${previewPage}`}
+                    className={`max-w-full max-h-[440px] w-auto h-auto block transition-opacity duration-150 ${
+                      isPreviewLoading ? 'opacity-50' : 'opacity-100'
+                    }`}
                   />
                   {/* Shaded cut masks */}
                   <div
@@ -241,7 +424,7 @@ export function CropPdfTool({ tool, onBack }: Props) {
                     type="range"
                     min={0}
                     max={maxVal}
-                    value={val}
+                    value={Math.min(val, maxVal)}
                     onChange={(e) => setter(Number(e.target.value))}
                     className="w-full accent-violet-600"
                   />
@@ -250,12 +433,18 @@ export function CropPdfTool({ tool, onBack }: Props) {
             </div>
 
             <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-700 flex justify-between">
-              <span>ขนาดหลังครอบตัดโดยประมาณ:</span>
+              <span>ขนาดหลังครอบตัดโดยประมาณ (หน้า {previewPage}):</span>
               <span className="font-mono font-semibold text-slate-900 tabular-nums">
                 {Math.max(10, pageSizeMm.w - leftMm - rightMm)} ×{' '}
                 {Math.max(10, pageSizeMm.h - topMm - bottomMm)} มม.
               </span>
             </div>
+
+            {hasMarginWarning && (
+              <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                ระยะตัดขอบรวมกันเกินขนาดหน้า {previewPage} กรุณาลดระยะตัดขอบลง
+              </p>
+            )}
 
             <div className="space-y-2.5">
               <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
@@ -272,7 +461,10 @@ export function CropPdfTool({ tool, onBack }: Props) {
                   <input
                     type="radio"
                     checked={!applyToAll}
-                    onChange={() => setApplyToAll(false)}
+                    onChange={() => {
+                      setApplyToAll(false);
+                      void renderPagePreview(targetPage);
+                    }}
                     className="text-violet-600 focus:ring-violet-500"
                   />
                   <span>ครอบตัดเฉพาะหน้า:</span>
@@ -282,10 +474,9 @@ export function CropPdfTool({ tool, onBack }: Props) {
                   min={1}
                   max={numPages}
                   disabled={applyToAll}
-                  value={targetPage}
-                  onChange={(e) =>
-                    setTargetPage(Math.max(1, Math.min(numPages, Number(e.target.value) || 1)))
-                  }
+                  value={targetPageInput}
+                  onChange={(e) => handleTargetPageChange(e.target.value)}
+                  onBlur={commitTargetPageInput}
                   className="w-20 px-2.5 py-1 text-sm font-mono border border-slate-300 rounded-md disabled:opacity-50"
                 />
               </div>
