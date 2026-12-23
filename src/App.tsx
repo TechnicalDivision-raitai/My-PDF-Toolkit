@@ -190,15 +190,17 @@ export default function App() {
           )}
         </main>
 
-        {/* Minimal Footer */}
-        <footer className="border-t border-slate-200 bg-white">
-          <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs sm:text-sm text-slate-500">
-            <p>
-              My PDF Toolkit · ประมวลผลเอกสาร PDF บนเบราว์เซอร์ของคุณ 100% (Offline Client-Side)
-            </p>
-            <p>ไฟล์เอกสารทั้งหมดไม่ถูกอัปโหลดไปยังเซิร์ฟเวอร์ภายนอก</p>
-          </div>
-        </footer>
+        {/* Minimal Footer (hidden in full-height PDF Reader mode) */}
+        {activeToolId !== 'pdf-reader' && (
+          <footer className="border-t border-slate-200 bg-white">
+            <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs sm:text-sm text-slate-500">
+              <p>
+                My PDF Toolkit · ประมวลผลเอกสาร PDF บนเบราว์เซอร์ของคุณ 100% (Offline Client-Side)
+              </p>
+              <p>ไฟล์เอกสารทั้งหมดไม่ถูกอัปโหลดไปยังเซิร์ฟเวอร์ภายนอก</p>
+            </div>
+          </footer>
+        )}
         <OfflineBanner />
         <ApiKeySettingsModal />
       </div>
