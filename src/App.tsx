@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CategoryId, TOOLS, ToolId } from './types/tools';
 import { ToolNavigationContext } from './contexts/ToolNavigationContext';
 import { GeminiKeyProvider } from './contexts/GeminiKeyContext';
@@ -25,10 +25,60 @@ import { CropPdfTool } from './components/tools/edit/CropPdfTool';
 import { EditPdfTool } from './components/tools/edit/EditPdfTool';
 import { PdfFormTool } from './components/tools/edit/PdfFormTool';
 
+interface LaunchParams {
+  files?: ReadonlyArray<{
+    kind?: string;
+    name?: string;
+    getFile: () => Promise<File>;
+  }>;
+}
+
+interface LaunchQueue {
+  setConsumer: (consumer: (launchParams: LaunchParams) => void | Promise<void>) => void;
+}
+
+declare global {
+  interface Window {
+    launchQueue?: LaunchQueue;
+  }
+}
+
 export default function App() {
   const [activeToolId, setActiveToolId] = useState<ToolId | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<CategoryId | 'all'>('all');
   const [forwardedFile, setForwardedFile] = useState<File | null>(null);
+  const [launchError, setLaunchError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('launchQueue' in window) || !window.launchQueue) {
+      return;
+    }
+
+    window.launchQueue.setConsumer(async (launchParams) => {
+      try {
+        if (!launchParams?.files || launchParams.files.length === 0) {
+          return;
+        }
+        const fileHandle = launchParams.files[0];
+        const file = await fileHandle.getFile();
+
+        const isPdf =
+          file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+        if (!isPdf) {
+          setLaunchError('ไม่สามารถเปิดไฟล์ได้ กรุณาเลือกไฟล์นามสกุล .pdf เท่านั้น');
+          return;
+        }
+
+        setLaunchError(null);
+        setForwardedFile(file);
+        setActiveToolId('pdf-reader');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch (err) {
+        console.error('Failed to open PDF from launchQueue:', err);
+        setLaunchError('ไม่สามารถเปิดไฟล์ PDF จากระบบปฏิบัติการได้ กรุณาลองใหม่อีกครั้ง');
+      }
+    });
+  }, []);
 
   const activeTool = activeToolId ? TOOLS.find((t) => t.id === activeToolId) ?? null : null;
 
@@ -112,6 +162,23 @@ export default function App() {
 
         {/* Main Content */}
         <main className="flex-1">
+          {launchError && (
+            <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 pt-4">
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-sm text-red-800"
+              >
+                <span>{launchError}</span>
+                <button
+                  type="button"
+                  onClick={() => setLaunchError(null)}
+                  className="px-2 py-0.5 text-xs font-medium text-red-700 hover:bg-red-100 rounded-md cursor-pointer"
+                >
+                  ปิด
+                </button>
+              </div>
+            </div>
+          )}
           {activeTool ? (
             renderActiveTool()
           ) : (
