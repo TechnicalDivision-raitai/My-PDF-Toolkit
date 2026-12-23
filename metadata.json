@@ -1,0 +1,6 @@
+{
+  "name": "All-in-One PDF Toolkit",
+  "description": "ชุดเครื่องมือจัดการ แก้ไข และแปลงไฟล์ PDF ครบวงจร ทำงานแบบ Offline บนเบราว์เซอร์ 100% ปลอดภัย ไม่มีการอัปโหลดไฟล์ขึ้นเซิร์ฟเวอร์",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": []
+}

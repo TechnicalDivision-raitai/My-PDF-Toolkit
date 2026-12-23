@@ -1,0 +1,306 @@
+import { useState } from 'react';
+import JSZip from 'jszip';
+import { PDFDocument } from 'pdf-lib';
+import { FileText, Scissors } from 'lucide-react';
+import { ToolDefinition } from '../../../types/tools';
+import {
+  closePdfJsDocument,
+  formatFileSize,
+  loadPdfJsDocument,
+  loadPdfLibDocument,
+  parseSplitGroups,
+  readFileAsBytes,
+  renderPdfJsPageToDataUrl,
+  stripExtension,
+} from '../../../utils/pdfCore';
+import { FileDropzone } from '../../FileDropzone';
+import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
+
+interface Props {
+  tool: ToolDefinition;
+  onBack: () => void;
+}
+
+export function SplitTool({ tool, onBack }: Props) {
+  const [file, setFile] = useState<File | null>(null);
+  const [bytes, setBytes] = useState<Uint8Array | null>(null);
+  const [numPages, setNumPages] = useState(0);
+  const [thumbs, setThumbs] = useState<string[]>([]);
+  const [mode, setMode] = useState<'ranges' | 'all'>('ranges');
+  const [rangeText, setRangeText] = useState('1-2, 3-4');
+  const [mergeRangesIntoOne, setMergeRangesIntoOne] = useState(false);
+
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [progressLabel, setProgressLabel] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<ProcessedResult | null>(null);
+
+  const handleFile = async (files: File[]) => {
+    const f = files[0];
+    if (!f || (!f.name.toLowerCase().endsWith('.pdf') && f.type !== 'application/pdf')) {
+      setError('กรุณาเลือกไฟล์นามสกุล .pdf เท่านั้น');
+      return;
+    }
+
+    setError(null);
+    setResult(null);
+    setIsProcessing(true);
+    setProgress(15);
+    setProgressLabel('กำลังเปิดไฟล์ PDF และสร้างภาพตัวอย่าง...');
+
+    try {
+      const data = await readFileAsBytes(f);
+      const pdfJsDoc = await loadPdfJsDocument(data);
+      const total = pdfJsDoc.numPages;
+
+      const previewLimit = Math.min(total, 12);
+      const loadedThumbs: string[] = [];
+      for (let p = 1; p <= previewLimit; p++) {
+        const { dataUrl } = await renderPdfJsPageToDataUrl(pdfJsDoc, p, 0.3);
+        loadedThumbs.push(dataUrl);
+        setProgress(15 + (p / previewLimit) * 80);
+      }
+      await closePdfJsDocument(pdfJsDoc);
+
+      setFile(f);
+      setBytes(data);
+      setNumPages(total);
+      setThumbs(loadedThumbs);
+      setRangeText(total > 1 ? `1-${Math.ceil(total / 2)}, ${Math.ceil(total / 2) + 1}-${total}` : '1');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ไม่สามารถอ่านไฟล์ PDF ได้');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleSplit = async () => {
+    if (!bytes || !file) return;
+    setError(null);
+    setResult(null);
+    setIsProcessing(true);
+    setProgress(10);
+    setProgressLabel('กำลังแยกหน้าเอกสาร PDF...');
+
+    try {
+      const srcDoc = await loadPdfLibDocument(bytes);
+      const baseName = stripExtension(file.name);
+
+      if (mode === 'all') {
+        const zip = new JSZip();
+        for (let i = 0; i < numPages; i++) {
+          setProgressLabel(`กำลังแยกหน้า ${i + 1} จาก ${numPages}...`);
+          const newDoc = await PDFDocument.create();
+          const [copied] = await newDoc.copyPages(srcDoc, [i]);
+          newDoc.addPage(copied);
+          const partBytes = await newDoc.save();
+          zip.file(`${baseName}_page_${String(i + 1).padStart(3, '0')}.pdf`, partBytes);
+          setProgress(10 + ((i + 1) / numPages) * 80);
+        }
+        setProgressLabel('กำลังบีบอัดไฟล์เป็น .ZIP...');
+        const zipBlob = await zip.generateAsync({ type: 'blob' });
+        setProgress(100);
+        setResult({
+          data: zipBlob,
+          filename: `${baseName}_split_all_pages.zip`,
+          mimeType: 'application/zip',
+          summary: `แยกออกเป็น ${numPages} ไฟล์เดี่ยวในรูปแบบ ZIP`,
+        });
+      } else {
+        const groups = parseSplitGroups(rangeText, numPages);
+        if (mergeRangesIntoOne || groups.length === 1) {
+          const outDoc = await PDFDocument.create();
+          const flatIndices = groups.flat().map((p) => p - 1);
+          const copied = await outDoc.copyPages(srcDoc, flatIndices);
+          copied.forEach((p) => outDoc.addPage(p));
+          const outBytes = await outDoc.save();
+          setProgress(100);
+          setResult({
+            data: outBytes,
+            filename: `${baseName}_split.pdf`,
+            mimeType: 'application/pdf',
+            summary: `ดึงออกมา ${flatIndices.length} หน้า เป็นไฟล์ PDF เดียว`,
+          });
+        } else {
+          const zip = new JSZip();
+          for (let g = 0; g < groups.length; g++) {
+            const pages = groups[g];
+            setProgressLabel(`กำลังสร้างไฟล์ชุดที่ ${g + 1} จาก ${groups.length}...`);
+            const outDoc = await PDFDocument.create();
+            const copied = await outDoc.copyPages(
+              srcDoc,
+              pages.map((p) => p - 1),
+            );
+            copied.forEach((p) => outDoc.addPage(p));
+            const outBytes = await outDoc.save();
+            const label =
+              pages.length === 1
+                ? `p${pages[0]}`
+                : `p${pages[0]}-${pages[pages.length - 1]}`;
+            zip.file(`${baseName}_part${g + 1}_${label}.pdf`, outBytes);
+            setProgress(10 + ((g + 1) / groups.length) * 80);
+          }
+          setProgressLabel('กำลังบีบอัดไฟล์เป็น .ZIP...');
+          const zipBlob = await zip.generateAsync({ type: 'blob' });
+          setProgress(100);
+          setResult({
+            data: zipBlob,
+            filename: `${baseName}_split_parts.zip`,
+            mimeType: 'application/zip',
+            summary: `แยกตามช่วงเป็น ${groups.length} ไฟล์ PDF ใน .ZIP`,
+          });
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ไม่สามารถแยกไฟล์ PDF ได้');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  return (
+    <ToolWorkspaceLayout
+      tool={tool}
+      onBack={onBack}
+      isProcessing={isProcessing}
+      progress={progress}
+      progressLabel={progressLabel}
+      error={error}
+      onDismissError={() => setError(null)}
+      result={result}
+      onReset={
+        file
+          ? () => {
+              setFile(null);
+              setBytes(null);
+              setThumbs([]);
+              setResult(null);
+              setError(null);
+            }
+          : undefined
+      }
+    >
+      {!file ? (
+        <FileDropzone
+          accept=".pdf,application/pdf"
+          category={tool.category}
+          title="วางไฟล์ PDF ที่ต้องการแยกหน้า"
+          onFilesSelected={handleFile}
+        />
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left: Page preview */}
+          <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5">
+            <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-100">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FileText className="w-5 h-5 text-orange-600 shrink-0" />
+                <span className="font-semibold text-slate-900 truncate">{file.name}</span>
+              </div>
+              <span className="text-xs font-mono text-slate-500 tabular-nums shrink-0">
+                {numPages} หน้า · {formatFileSize(file.size)}
+              </span>
+            </div>
+
+            <div className="mt-4 grid grid-cols-3 sm:grid-cols-4 gap-3">
+              {thumbs.map((src, idx) => (
+                <div
+                  key={idx}
+                  className="border border-slate-200 rounded-lg overflow-hidden bg-slate-50"
+                >
+                  <img
+                    src={src}
+                    alt={`หน้า ${idx + 1}`}
+                    className="w-full aspect-[3/4] object-contain bg-white"
+                  />
+                  <div className="py-1 text-center text-xs font-mono text-slate-600 border-t border-slate-100 tabular-nums">
+                    หน้า {idx + 1}
+                  </div>
+                </div>
+              ))}
+            </div>
+            {numPages > thumbs.length && (
+              <p className="mt-3 text-xs text-slate-500 text-center">
+                แสดงตัวอย่าง {thumbs.length} หน้าแรกจากทั้งหมด {numPages} หน้า
+              </p>
+            )}
+          </div>
+
+          {/* Right: Settings */}
+          <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-5">
+            <h2 className="text-base font-semibold text-slate-900">ตั้งค่าการแยกไฟล์</h2>
+
+            <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setMode('ranges')}
+                className={`py-2 px-3 text-sm font-medium rounded-md transition-colors cursor-pointer ${
+                  mode === 'ranges'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                แยกตามช่วงหน้า
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('all')}
+                className={`py-2 px-3 text-sm font-medium rounded-md transition-colors cursor-pointer ${
+                  mode === 'all'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                แยกออกทุกหน้า
+              </button>
+            </div>
+
+            {mode === 'ranges' ? (
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1.5">
+                    ระบุช่วงหน้าที่ต้องการแยก (เช่น 1-3, 4-6, 8)
+                  </label>
+                  <input
+                    type="text"
+                    value={rangeText}
+                    onChange={(e) => setRangeText(e.target.value)}
+                    placeholder="1-3, 4-6"
+                    className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-500"
+                  />
+                  <p className="mt-1.5 text-xs text-slate-500">
+                    คั่นแต่ละช่วงด้วยเครื่องหมายจุลภาค (,) โดยแต่ละช่วงจะถูกแยกเป็น 1 ไฟล์ PDF
+                  </p>
+                </div>
+
+                <label className="flex items-start gap-2.5 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={mergeRangesIntoOne}
+                    onChange={(e) => setMergeRangesIntoOne(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-orange-600 focus:ring-orange-500"
+                  />
+                  <span>รวมช่วงหน้าที่เลือกทั้งหมดเป็นไฟล์ PDF เดียวกัน (ไม่แยกเป็นหลายไฟล์)</span>
+                </label>
+              </div>
+            ) : (
+              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-600">
+                ระบบจะแยกหน้าเอกสารทั้ง <span className="font-semibold text-slate-900 font-mono">{numPages}</span> หน้า ออกเป็นไฟล์ PDF เดี่ยวจำนวน {numPages} ไฟล์ และบีบอัดเป็นไฟล์ <span className="font-mono font-medium">.ZIP</span> ให้ดาวน์โหลดในครั้งเดียว
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={isProcessing}
+              onClick={handleSplit}
+              className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-orange-600 hover:bg-orange-700 disabled:opacity-50 rounded-lg shadow-xs transition-colors cursor-pointer"
+            >
+              <Scissors className="w-4 h-4" />
+              <span>แยกไฟล์ PDF</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </ToolWorkspaceLayout>
+  );
+}
