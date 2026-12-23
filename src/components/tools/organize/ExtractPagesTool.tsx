@@ -14,6 +14,7 @@ import {
 import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
 import { useInitialFile } from '../../../hooks/useInitialFile';
+import { useToolNavigation } from '../../../contexts/ToolNavigationContext';
 
 interface PagePreview {
   pageNumber: number;
@@ -27,11 +28,15 @@ interface Props {
 }
 
 export function ExtractPagesTool({ tool, onBack, initialFile }: Props) {
+  const nav = useToolNavigation();
+  const isInsideReader = Boolean(nav?.isInsideReader);
+
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [pages, setPages] = useState<PagePreview[]>([]);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [extractMode, setExtractMode] = useState<'single' | 'separate'>('single');
+  const [deleteAfterExtract, setDeleteAfterExtract] = useState(false);
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -103,6 +108,28 @@ export function ExtractPagesTool({ tool, onBack, initialFile }: Props) {
     try {
       const srcDoc = await loadPdfLibDocument(bytes);
       const orderedPages = Array.from(selected).sort((a, b) => a - b);
+      const remainingIndices = pages
+        .map((p) => p.pageNumber - 1)
+        .filter((idx) => !selected.has(idx + 1));
+
+      if (isInsideReader && deleteAfterExtract && remainingIndices.length === 0) {
+        setError('ไม่สามารถลบหน้าทั้งหมดออกจากเอกสารเดิมได้ (ต้องเหลืออย่างน้อย 1 หน้า)');
+        return;
+      }
+
+      const updatedSource =
+        isInsideReader && deleteAfterExtract && remainingIndices.length > 0
+          ? await (async () => {
+              const remainingDoc = await PDFDocument.create();
+              const copiedRemaining = await remainingDoc.copyPages(srcDoc, remainingIndices);
+              copiedRemaining.forEach((p) => remainingDoc.addPage(p));
+              return {
+                bytes: await remainingDoc.save(),
+                summary: `ลบออก ${orderedPages.length} หน้า (เหลือ ${remainingIndices.length} หน้า)`,
+              };
+            })()
+          : undefined;
+
       const baseName = stripExtension(file.name);
 
       if (extractMode === 'single' || orderedPages.length === 1) {
@@ -119,6 +146,7 @@ export function ExtractPagesTool({ tool, onBack, initialFile }: Props) {
           filename: `${baseName}_extracted.pdf`,
           mimeType: 'application/pdf',
           summary: `แยกออกมา ${orderedPages.length} หน้า (${orderedPages.join(', ')})`,
+          updatedSource,
         });
       } else {
         const zip = new JSZip();
@@ -139,6 +167,7 @@ export function ExtractPagesTool({ tool, onBack, initialFile }: Props) {
           filename: `${baseName}_extracted_pages.zip`,
           mimeType: 'application/zip',
           summary: `แยกออกเป็น ${orderedPages.length} ไฟล์เดี่ยวในรูปแบบ ZIP`,
+          updatedSource,
         });
       }
     } catch (err) {
@@ -208,6 +237,18 @@ export function ExtractPagesTool({ tool, onBack, initialFile }: Props) {
                   แยกไฟล์ละหน้า (.ZIP)
                 </button>
               </div>
+
+              {isInsideReader && (
+                <label className="inline-flex items-center gap-2 text-xs sm:text-sm text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={deleteAfterExtract}
+                    onChange={(e) => setDeleteAfterExtract(e.target.checked)}
+                    className="rounded border-slate-300 text-orange-600 focus:ring-orange-500"
+                  />
+                  <span>ลบหน้าที่แยกออกจากเอกสารเดิม</span>
+                </label>
+              )}
             </div>
 
             <div className="flex items-center gap-2.5">

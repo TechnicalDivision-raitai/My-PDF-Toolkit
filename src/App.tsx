@@ -1,29 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { AlertTriangle } from 'lucide-react';
 import { CategoryId, TOOLS, ToolId } from './types/tools';
 import { ToolNavigationContext } from './contexts/ToolNavigationContext';
 import { GeminiKeyProvider } from './contexts/GeminiKeyContext';
 import { ApiKeySettingsModal } from './components/ApiKeySettingsModal';
+import { PdfPasswordModal } from './components/PdfPasswordModal';
 import { TopBar } from './components/TopBar';
 import { Dashboard } from './components/Dashboard';
 import { OfflineBanner } from './components/OfflineBanner';
 import { PdfReaderTool } from './components/tools/organize/PdfReaderTool';
-import { MergeTool } from './components/tools/organize/MergeTool';
-import { SplitTool } from './components/tools/organize/SplitTool';
-import { RemovePagesTool } from './components/tools/organize/RemovePagesTool';
-import { ExtractPagesTool } from './components/tools/organize/ExtractPagesTool';
-import { OrganizePagesTool } from './components/tools/organize/OrganizePagesTool';
-import { SplitHalfPageTool } from './components/tools/organize/SplitHalfPageTool';
-import { NupTool } from './components/tools/organize/NupTool';
-import { ScanToPdfTool } from './components/tools/organize/ScanToPdfTool';
-import { JpgToPdfTool } from './components/tools/convert/JpgToPdfTool';
-import { PdfToJpgTool } from './components/tools/convert/PdfToJpgTool';
-import { ScanToWordTool } from './components/tools/convert/ScanToWordTool';
-import { RotateTool } from './components/tools/edit/RotateTool';
-import { PageNumbersTool } from './components/tools/edit/PageNumbersTool';
-import { WatermarkTool } from './components/tools/edit/WatermarkTool';
-import { CropPdfTool } from './components/tools/edit/CropPdfTool';
-import { EditPdfTool } from './components/tools/edit/EditPdfTool';
-import { PdfFormTool } from './components/tools/edit/PdfFormTool';
+import { ToolRunner } from './components/ToolRunner';
 
 interface LaunchParams {
   files?: ReadonlyArray<{
@@ -49,6 +35,15 @@ export default function App() {
   const [forwardedFile, setForwardedFile] = useState<File | null>(null);
   const [forwardedFiles, setForwardedFiles] = useState<File[] | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  const [unsavedReaderInfo, setUnsavedReaderInfo] = useState<{
+    hasUnsaved: boolean;
+    fileNames: string[];
+  }>({ hasUnsaved: false, fileNames: [] });
+  const [pendingNavAction, setPendingNavAction] = useState<(() => void) | null>(null);
+
+  const handleUnsavedReaderChange = useCallback((hasUnsaved: boolean, fileNames: string[]) => {
+    setUnsavedReaderInfo({ hasUnsaved, fileNames });
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !('launchQueue' in window) || !window.launchQueue) {
@@ -84,75 +79,60 @@ export default function App() {
 
   const activeTool = activeToolId ? TOOLS.find((t) => t.id === activeToolId) ?? null : null;
 
+  const guardLeaveReader = (action: () => void) => {
+    if (activeToolId === 'pdf-reader' && unsavedReaderInfo.hasUnsaved) {
+      setPendingNavAction(() => action);
+      return;
+    }
+    action();
+  };
+
   const navigateCategory = (cat: CategoryId | 'all') => {
-    setForwardedFile(null);
-    setForwardedFiles(null);
-    setActiveToolId(null);
-    setSelectedCategory(cat);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    guardLeaveReader(() => {
+      setForwardedFile(null);
+      setForwardedFiles(null);
+      setActiveToolId(null);
+      setSelectedCategory(cat);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
   };
 
   const openTool = (id: ToolId, initialFile?: File | null) => {
-    setForwardedFile(initialFile ?? null);
-    setForwardedFiles(null);
-    setActiveToolId(id);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (id === 'pdf-reader' && activeToolId === 'pdf-reader' && !initialFile) {
+      return;
+    }
+    guardLeaveReader(() => {
+      setForwardedFile(initialFile ?? null);
+      setForwardedFiles(null);
+      setActiveToolId(id);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
   };
 
   const renderActiveTool = () => {
     if (!activeTool) return null;
     const goBack = () => {
-      setForwardedFile(null);
-      setForwardedFiles(null);
-      setActiveToolId(null);
+      guardLeaveReader(() => {
+        setForwardedFile(null);
+        setForwardedFiles(null);
+        setActiveToolId(null);
+      });
     };
 
-    switch (activeTool.id) {
-      case 'pdf-reader':
-        return (
-          <PdfReaderTool
-            tool={activeTool}
-            onBack={goBack}
-            initialFile={forwardedFile}
-            initialFiles={forwardedFiles}
-            onForwardFile={(targetId, file) => openTool(targetId, file)}
-          />
-        );
-      case 'merge':
-        return <MergeTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'split':
-        return <SplitTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'remove-pages':
-        return <RemovePagesTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'extract-pages':
-        return <ExtractPagesTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'organize':
-        return <OrganizePagesTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'split-half':
-        return <SplitHalfPageTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'n-up':
-        return <NupTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'scan-to-pdf':
-        return <ScanToPdfTool tool={activeTool} onBack={goBack} />;
-      case 'jpg-to-pdf':
-        return <JpgToPdfTool tool={activeTool} onBack={goBack} />;
-      case 'pdf-to-jpg':
-        return <PdfToJpgTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'scan-to-word':
-        return <ScanToWordTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'rotate':
-        return <RotateTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'page-numbers':
-        return <PageNumbersTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'watermark':
-        return <WatermarkTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'crop':
-        return <CropPdfTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'edit-pdf':
-        return <EditPdfTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
-      case 'pdf-form':
-        return <PdfFormTool tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
+    if (activeTool.id === 'pdf-reader') {
+      return (
+        <PdfReaderTool
+          tool={activeTool}
+          onBack={goBack}
+          initialFile={forwardedFile}
+          initialFiles={forwardedFiles}
+          onForwardFile={(targetId, file) => openTool(targetId, file)}
+          onUnsavedChange={handleUnsavedReaderChange}
+        />
+      );
     }
+
+    return <ToolRunner tool={activeTool} onBack={goBack} initialFile={forwardedFile} />;
   };
 
   return (
@@ -209,6 +189,66 @@ export default function App() {
         )}
         <OfflineBanner />
         <ApiKeySettingsModal />
+        <PdfPasswordModal />
+
+        {pendingNavAction && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[1px] flex items-center justify-center p-4"
+            onClick={() => setPendingNavAction(null)}
+          >
+            <div
+              className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-5 shadow-2xl space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-xl bg-amber-100 text-amber-700 shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-base font-bold text-slate-900">
+                    มีไฟล์ที่แก้ไขแล้วยังไม่ได้บันทึก
+                  </h3>
+                  <p className="mt-1 text-sm text-slate-600">
+                    หากออกจากหน้าเปิดอ่าน PDF ไฟล์ที่แก้ไขแล้วยังไม่ได้บันทึกจะสูญหาย:
+                  </p>
+                  {unsavedReaderInfo.fileNames.length > 0 && (
+                    <ul className="mt-1.5 list-disc pl-5 text-xs text-slate-700 max-h-24 overflow-y-auto space-y-0.5">
+                      {unsavedReaderInfo.fileNames.map((name, idx) => (
+                        <li key={`${name}-${idx}`} className="truncate">
+                          {name}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setPendingNavAction(null)}
+                  className="px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#F05A3C] hover:bg-[#e0482a] rounded-lg cursor-pointer"
+                >
+                  กลับไปหน้าเปิดอ่านเพื่อบันทึก
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const action = pendingNavAction;
+                    setPendingNavAction(null);
+                    setUnsavedReaderInfo({ hasUnsaved: false, fileNames: [] });
+                    action();
+                  }}
+                  className="px-3.5 py-2 text-xs sm:text-sm font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg cursor-pointer"
+                >
+                  ออกโดยไม่บันทึก
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </ToolNavigationContext.Provider>
     </GeminiKeyProvider>

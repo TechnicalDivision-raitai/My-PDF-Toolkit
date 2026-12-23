@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import JSZip from 'jszip';
 import {
-  ArrowRight,
+  AlertTriangle,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -15,16 +17,22 @@ import {
   RotateCw,
   ScrollText,
   UploadCloud,
+  Wrench,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { CATEGORIES, CategoryId, TOOLS, ToolDefinition, ToolId } from '../../../types/tools';
 import {
+  ReaderToolResultPayload,
+  ToolNavigationContext,
+} from '../../../contexts/ToolNavigationContext';
+import {
   closePdfJsDocument,
   formatFileSize,
   loadPdfJsDocument,
   PdfJsDoc,
+  PdfPasswordCancelledError,
   readFileAsBytes,
   renderPdfJsPageToCanvas,
   renderPdfJsPageToDataUrl,
@@ -32,6 +40,7 @@ import {
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
 import { ToolIcon } from '../../ToolIcon';
+import { ToolRunner } from '../../ToolRunner';
 import { ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
 
 interface Props {
@@ -40,6 +49,7 @@ interface Props {
   initialFile?: File | null;
   initialFiles?: File[] | null;
   onForwardFile?: (targetToolId: ToolId, file: File) => void;
+  onUnsavedChange?: (hasUnsaved: boolean, dirtyNames: string[]) => void;
 }
 
 type ViewMode = 'single' | 'scroll';
@@ -65,6 +75,7 @@ interface ReaderTab {
   scrollFitMode: FitMode;
   scrollCustomZoom: number;
   rotationOffset: number;
+  isDirty?: boolean;
 }
 
 const FORWARDABLE_TOOLS = TOOLS.filter(
@@ -78,7 +89,7 @@ export function PdfReaderTool({
   onBack,
   initialFile,
   initialFiles,
-  onForwardFile,
+  onUnsavedChange,
 }: Props) {
   const [tabs, setTabs] = useState<ReaderTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
@@ -97,6 +108,16 @@ export function PdfReaderTool({
 
   const [showForwardMenu, setShowForwardMenu] = useState(false);
   const [showZoomMenu, setShowZoomMenu] = useState(false);
+  const [embeddedTool, setEmbeddedTool] = useState<{
+    toolId: ToolId;
+    file: File;
+    sourceTabId: string;
+    key: number;
+  } | null>(null);
+  const [readerBanner, setReaderBanner] = useState<string | null>(null);
+  const [pendingCloseConfirm, setPendingCloseConfirm] = useState<
+    { type: 'single'; tab: ReaderTab } | { type: 'all'; dirtyTabs: ReaderTab[] } | null
+  >(null);
 
   const tabsRef = useRef<ReaderTab[]>([]);
   tabsRef.current = tabs;
@@ -121,20 +142,45 @@ export function PdfReaderTool({
     [tabs, activeTabId],
   );
 
+  const embeddedToolDef = useMemo(
+    () => (embeddedTool ? TOOLS.find((t) => t.id === embeddedTool.toolId) ?? null : null),
+    [embeddedTool],
+  );
+
   const updateActiveTab = (updater: (tab: ReaderTab) => ReaderTab) => {
     if (!activeTab) return;
     const targetId = activeTab.id;
     setTabs((prev) => prev.map((t) => (t.id === targetId ? updater(t) : t)));
   };
 
-  // Cleanup all open pdf.js documents on unmount
+  // Cleanup all open pdf.js documents and unsaved state on unmount
   useEffect(() => {
     return () => {
       tabsRef.current.forEach((t) => {
         void closePdfJsDocument(t.pdfDoc);
       });
+      onUnsavedChange?.(false, []);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Warn user before closing browser/PWA window when any tab has unsaved edits
+  useEffect(() => {
+    const dirtyTabs = tabs.filter((t) => t.isDirty);
+    const hasUnsaved = dirtyTabs.length > 0;
+    onUnsavedChange?.(
+      hasUnsaved,
+      dirtyTabs.map((t) => t.file.name),
+    );
+
+    if (!hasUnsaved) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [tabs, onUnsavedChange]);
 
   // Sync page number input when switching tabs or pages
   useEffect(() => {
@@ -177,6 +223,13 @@ export function PdfReaderTool({
       document.removeEventListener('keydown', handleKey);
     };
   }, [showForwardMenu, showZoomMenu]);
+
+  // Auto-dismiss success banner after opening result tabs
+  useEffect(() => {
+    if (!readerBanner) return;
+    const timer = window.setTimeout(() => setReaderBanner(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [readerBanner]);
 
   // Observe main reading viewport dimensions for crisp Fit-to-Window & Fit-to-Width sizing
   useEffect(() => {
@@ -271,6 +324,7 @@ export function PdfReaderTool({
     };
   }, [
     activeTab?.id,
+    activeTab?.pdfDoc,
     activeTab?.viewMode,
     activeTab?.currentPage,
     activeTab?.rotationOffset,
@@ -320,7 +374,7 @@ export function PdfReaderTool({
     return () => {
       cancelled = true;
     };
-  }, [activeTab?.id, activeTab?.viewMode, activeTab?.rotationOffset, effectiveZoom]);
+  }, [activeTab?.id, activeTab?.pdfDoc, activeTab?.viewMode, activeTab?.rotationOffset, effectiveZoom]);
 
   // Reset or align scroll position when switching tabs
   useEffect(() => {
@@ -406,7 +460,7 @@ export function PdfReaderTool({
 
   // Keyboard navigation (Arrow keys / PageUp / PageDown)
   useEffect(() => {
-    if (!activeTab || activeTab.numPages <= 1) return;
+    if (!activeTab || activeTab.numPages <= 1 || embeddedTool) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -439,9 +493,12 @@ export function PdfReaderTool({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab?.id, activeTab?.numPages, activeTab?.currentPage, activeTab?.viewMode]);
+  }, [activeTab?.id, activeTab?.numPages, activeTab?.currentPage, activeTab?.viewMode, Boolean(embeddedTool)]);
 
-  const openFilesAsTabs = async (incomingFiles: File[]) => {
+  const openFilesAsTabs = async (
+    incomingFiles: File[],
+    options?: { markDirty?: boolean },
+  ) => {
     const validPdfs = incomingFiles.filter(
       (f) => f.name.toLowerCase().endsWith('.pdf') || f.type === 'application/pdf',
     );
@@ -465,6 +522,7 @@ export function PdfReaderTool({
     }
 
     const createdTabs: ReaderTab[] = [];
+    const failedMessages: string[] = [];
 
     try {
       for (let i = 0; i < validPdfs.length; i++) {
@@ -473,53 +531,63 @@ export function PdfReaderTool({
           setProgressLabel(`กำลังเปิดไฟล์ (${i + 1}/${validPdfs.length}): ${f.name}`);
         }
 
-        const data = await readFileAsBytes(f);
-        const doc = await loadPdfJsDocument(data);
+        try {
+          const data = await readFileAsBytes(f);
+          const doc = await loadPdfJsDocument(data, { fileName: f.name });
 
-        const total = doc.numPages;
-        const loadedThumbs: string[] = [];
-        const sizes: Record<number, PageSize> = {};
+          const total = doc.numPages;
+          const loadedThumbs: string[] = [];
+          const sizes: Record<number, PageSize> = {};
 
-        for (let p = 1; p <= total; p++) {
-          const page = await doc.getPage(p);
-          const baseVp = page.getViewport({ scale: 1, rotation: page.rotate });
-          sizes[p] = { width: baseVp.width, height: baseVp.height };
+          for (let p = 1; p <= total; p++) {
+            const page = await doc.getPage(p);
+            const baseVp = page.getViewport({ scale: 1, rotation: page.rotate });
+            sizes[p] = { width: baseVp.width, height: baseVp.height };
 
-          const { dataUrl } = await renderPdfJsPageToDataUrl(doc, p, 0.42);
-          loadedThumbs.push(dataUrl);
+            const { dataUrl } = await renderPdfJsPageToDataUrl(doc, p, 0.42);
+            loadedThumbs.push(dataUrl);
 
-          if (!hadTabsOpen) {
-            const fileShare = 1 / validPdfs.length;
-            const overall = (i + p / total) * fileShare;
-            setProgress(10 + overall * 90);
+            if (!hadTabsOpen) {
+              const fileShare = 1 / validPdfs.length;
+              const overall = (i + p / total) * fileShare;
+              setProgress(10 + overall * 90);
+            }
           }
-        }
 
-        createdTabs.push({
-          id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`,
-          file: f,
-          bytes: data,
-          pdfDoc: doc,
-          numPages: total,
-          currentPage: 1,
-          thumbs: loadedThumbs,
-          pageSizes: sizes,
-          viewMode: 'single',
-          singleFitMode: 'fit-page',
-          singleCustomZoom: 1,
-          scrollFitMode: 'custom',
-          scrollCustomZoom: 1,
-          rotationOffset: 0,
-        });
+          createdTabs.push({
+            id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`,
+            file: f,
+            bytes: data,
+            pdfDoc: doc,
+            numPages: total,
+            currentPage: 1,
+            thumbs: loadedThumbs,
+            pageSizes: sizes,
+            viewMode: 'single',
+            singleFitMode: 'fit-page',
+            singleCustomZoom: 1,
+            scrollFitMode: 'custom',
+            scrollCustomZoom: 1,
+            rotationOffset: 0,
+            isDirty: Boolean(options?.markDirty),
+          });
+        } catch (err) {
+          if (err instanceof PdfPasswordCancelledError) {
+            continue;
+          }
+          failedMessages.push(
+            err instanceof Error ? `${f.name}: ${err.message}` : `ไม่สามารถเปิดไฟล์ ${f.name} ได้`,
+          );
+        }
       }
 
       if (createdTabs.length > 0) {
         setTabs((prev) => [...prev, ...createdTabs]);
         setActiveTabId(createdTabs[0].id);
       }
-    } catch (err) {
-      createdTabs.forEach((t) => void closePdfJsDocument(t.pdfDoc));
-      setError(err instanceof Error ? err.message : 'ไม่สามารถเปิดไฟล์ PDF ได้');
+      if (failedMessages.length > 0) {
+        setError(failedMessages[0]);
+      }
     } finally {
       setIsProcessing(false);
       setIsAddingTabs(false);
@@ -543,31 +611,196 @@ export function PdfReaderTool({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialFile]);
 
-  const handleCloseTab = (tabId: string) => {
-    const closing = tabs.find((t) => t.id === tabId);
+  const performCloseTab = (tabId: string) => {
+    const closing = tabsRef.current.find((t) => t.id === tabId);
     if (closing) {
       void closePdfJsDocument(closing.pdfDoc);
     }
 
-    const closingIdx = tabs.findIndex((t) => t.id === tabId);
-    const remaining = tabs.filter((t) => t.id !== tabId);
+    const currentTabs = tabsRef.current;
+    const closingIdx = currentTabs.findIndex((t) => t.id === tabId);
+    const remaining = currentTabs.filter((t) => t.id !== tabId);
     setTabs(remaining);
 
-    if (activeTab?.id === tabId) {
+    if (activeTabId === tabId || activeTab?.id === tabId) {
       if (remaining.length === 0) {
         setActiveTabId(null);
+        setEmbeddedTool(null);
       } else {
-        const nextIndex = Math.min(closingIdx, remaining.length - 1);
+        const nextIndex = Math.min(Math.max(0, closingIdx), remaining.length - 1);
         setActiveTabId(remaining[nextIndex].id);
       }
     }
   };
 
-  const handleCloseAllTabs = () => {
-    tabs.forEach((t) => void closePdfJsDocument(t.pdfDoc));
+  const performCloseAllTabs = () => {
+    tabsRef.current.forEach((t) => void closePdfJsDocument(t.pdfDoc));
     setTabs([]);
     setActiveTabId(null);
+    setEmbeddedTool(null);
+    setReaderBanner(null);
     setError(null);
+  };
+
+  const handleCloseTab = (tabId: string) => {
+    const closing = tabs.find((t) => t.id === tabId);
+    if (!closing) return;
+    if (closing.isDirty) {
+      setPendingCloseConfirm({ type: 'single', tab: closing });
+      return;
+    }
+    performCloseTab(tabId);
+  };
+
+  const handleCloseAllTabs = () => {
+    const dirtyTabs = tabs.filter((t) => t.isDirty);
+    if (dirtyTabs.length > 0) {
+      setPendingCloseConfirm({ type: 'all', dirtyTabs });
+      return;
+    }
+    performCloseAllTabs();
+  };
+
+  const handleDownloadTab = (tab: ReaderTab) => {
+    triggerDownload(tab.bytes, tab.file.name, 'application/pdf');
+    if (tab.isDirty) {
+      setTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, isDirty: false } : t)));
+    }
+  };
+
+  const handleOpenToolInReader = (targetId: ToolId, sourceFile: File, sourceTabId: string) => {
+    setShowForwardMenu(false);
+    setShowZoomMenu(false);
+    setReaderBanner(null);
+    setEmbeddedTool({ toolId: targetId, file: sourceFile, sourceTabId, key: Date.now() });
+  };
+
+  const updateSourceTabFromBytes = async (
+    sourceTabId: string,
+    newBytes: Uint8Array,
+    newFilename?: string,
+  ): Promise<boolean> => {
+    const targetTab = tabsRef.current.find((t) => t.id === sourceTabId);
+    if (!targetTab) return false;
+
+    const updatedFile = new File(
+      [newBytes.slice().buffer],
+      newFilename ?? targetTab.file.name,
+      { type: 'application/pdf', lastModified: Date.now() },
+    );
+
+    const newDoc = await loadPdfJsDocument(newBytes, { fileName: updatedFile.name });
+    const newTotal = newDoc.numPages;
+    const loadedThumbs: string[] = [];
+    const sizes: Record<number, PageSize> = {};
+
+    for (let p = 1; p <= newTotal; p++) {
+      const page = await newDoc.getPage(p);
+      const baseVp = page.getViewport({ scale: 1, rotation: page.rotate });
+      sizes[p] = { width: baseVp.width, height: baseVp.height };
+      const { dataUrl } = await renderPdfJsPageToDataUrl(newDoc, p, 0.42);
+      loadedThumbs.push(dataUrl);
+    }
+
+    const oldDoc = targetTab.pdfDoc;
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === sourceTabId
+          ? {
+              ...t,
+              file: updatedFile,
+              bytes: newBytes,
+              pdfDoc: newDoc,
+              numPages: newTotal,
+              currentPage: Math.min(t.currentPage, newTotal),
+              thumbs: loadedThumbs,
+              pageSizes: sizes,
+              isDirty: true,
+            }
+          : t,
+      ),
+    );
+    void closePdfJsDocument(oldDoc);
+    return true;
+  };
+
+  const handleEmbeddedToolResult = async (
+    result: ReaderToolResultPayload,
+    sourceTabId: string,
+  ) => {
+    const isPdf =
+      result.mimeType === 'application/pdf' || result.filename.toLowerCase().endsWith('.pdf');
+    const isZip =
+      result.mimeType === 'application/zip' || result.filename.toLowerCase().endsWith('.zip');
+
+    let sourceUpdated = false;
+    if (result.updatedSource) {
+      try {
+        sourceUpdated = await updateSourceTabFromBytes(
+          sourceTabId,
+          result.updatedSource.bytes,
+          result.updatedSource.filename,
+        );
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? `แยกหน้าสำเร็จ แต่ไม่สามารถอัปเดตเอกสารต้นฉบับได้: ${err.message}`
+            : 'แยกหน้าสำเร็จ แต่ไม่สามารถอัปเดตเอกสารต้นฉบับได้',
+        );
+      }
+    }
+
+    if (isPdf) {
+      const blobPart = result.data instanceof Blob ? result.data : result.data.slice().buffer;
+      const nextFile = new File([blobPart], result.filename, {
+        type: 'application/pdf',
+        lastModified: Date.now(),
+      });
+      setEmbeddedTool(null);
+      await openFilesAsTabs([nextFile], { markDirty: true });
+      setReaderBanner(
+        sourceUpdated
+          ? `เปิดแท็บใหม่ "${result.filename}" และลบหน้าที่แยกออกจากเอกสารเดิมแล้ว (กรุณากดบันทึกไฟล์ที่มีจุดสีส้มก่อนปิด)`
+          : `เปิดแท็บใหม่ "${result.filename}" แล้ว สามารถตรวจสอบและกดบันทึกได้ทันที (แท็บเดิมยังคงอยู่)`,
+      );
+      return;
+    }
+
+    if (isZip) {
+      try {
+        const zip = await JSZip.loadAsync(result.data);
+        const pdfEntries = Object.values(zip.files)
+          .filter((entry) => !entry.dir && entry.name.toLowerCase().endsWith('.pdf'))
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+
+        if (pdfEntries.length > 0 && pdfEntries.length <= 12) {
+          const extractedFiles: File[] = [];
+          for (const entry of pdfEntries) {
+            const bytes = await entry.async('uint8array');
+            const baseName = entry.name.split('/').pop() || entry.name;
+            extractedFiles.push(
+              new File([bytes.slice().buffer], baseName, {
+                type: 'application/pdf',
+                lastModified: Date.now(),
+              }),
+            );
+          }
+          setEmbeddedTool(null);
+          await openFilesAsTabs(extractedFiles, { markDirty: true });
+          setReaderBanner(
+            sourceUpdated
+              ? `เปิดแท็บใหม่ ${extractedFiles.length} ไฟล์ และลบหน้าที่แยกออกจากเอกสารเดิมแล้ว (กรุณากดบันทึกไฟล์ที่มีจุดสีส้มก่อนปิด)`
+              : `เปิดแท็บใหม่ ${extractedFiles.length} ไฟล์แล้ว สามารถเลือกดูและกดบันทึกแต่ละแท็บได้ทันที (แท็บเดิมยังคงอยู่)`,
+          );
+        } else if (sourceUpdated) {
+          setReaderBanner(
+            'ลบหน้าที่แยกออกจากเอกสารเดิมแล้ว (กรุณาดาวน์โหลดไฟล์ผลลัพธ์ด้านล่างและบันทึกเอกสารเดิมก่อนปิด)',
+          );
+        }
+      } catch {
+        // Keep embedded tool download box visible if archive inspection fails
+      }
+    }
   };
 
   const handleViewportScroll = () => {
@@ -700,17 +933,20 @@ export function PdfReaderTool({
   return (
     <div
       onDragOver={(e) => {
+        if (embeddedTool) return;
         if (e.dataTransfer?.types?.includes('Files')) {
           e.preventDefault();
           setIsDraggingOverReader(true);
         }
       }}
       onDragLeave={(e) => {
+        if (embeddedTool) return;
         if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node)) {
           setIsDraggingOverReader(false);
         }
       }}
       onDrop={(e) => {
+        if (embeddedTool) return;
         if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
           e.preventDefault();
           setIsDraggingOverReader(false);
@@ -752,7 +988,9 @@ export function PdfReaderTool({
                   setActiveTabId(tab.id);
                 }
               }}
-              title={`${tab.file.name} (${tab.numPages} หน้า · ${formatFileSize(tab.file.size)})`}
+              title={`${tab.file.name} (${tab.numPages} หน้า · ${formatFileSize(tab.file.size)})${
+                tab.isDirty ? ' — มีการแก้ไขที่ยังไม่ได้บันทึก' : ''
+              }`}
               className={`group flex items-center gap-1.5 pl-2.5 pr-1.5 py-1.5 text-xs rounded-t-lg border-t border-x transition-colors cursor-pointer shrink-0 select-none ${
                 isActive
                   ? 'bg-[#f8f9fa] text-slate-900 border-slate-300 font-semibold -mb-px pb-[7px] z-10'
@@ -764,6 +1002,12 @@ export function PdfReaderTool({
                   isActive ? 'text-[#F05A3C]' : 'text-slate-500'
                 }`}
               />
+              {tab.isDirty && (
+                <span
+                  title="ยังไม่ได้บันทึกไฟล์"
+                  className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
+                />
+              )}
               <span className="truncate max-w-[140px] sm:max-w-[190px]">{tab.file.name}</span>
               <span className="text-[10px] font-mono text-slate-400 shrink-0">
                 {tab.numPages}น.
@@ -1020,76 +1264,88 @@ export function PdfReaderTool({
 
           <button
             type="button"
-            onClick={() =>
-              triggerDownload(activeTab.bytes, activeTab.file.name, 'application/pdf')
+            onClick={() => handleDownloadTab(activeTab)}
+            title={
+              activeTab.isDirty
+                ? 'ไฟล์นี้มีการแก้ไขที่ยังไม่ได้บันทึก กดเพื่อบันทึก/ดาวน์โหลด'
+                : 'ดาวน์โหลดไฟล์ PDF'
             }
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold bg-[#F05A3C] hover:bg-[#e0482a] text-white rounded-md cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">ดาวน์โหลด</span>
+            <span className="hidden sm:inline">
+              {activeTab.isDirty ? 'บันทึกไฟล์' : 'ดาวน์โหลด'}
+            </span>
+            {activeTab.isDirty && (
+              <span
+                aria-hidden="true"
+                className="w-2 h-2 rounded-full bg-amber-300 ring-1 ring-white/80 shrink-0"
+              />
+            )}
           </button>
 
-          {onForwardFile && (
-            <div
-              className="relative flex items-center gap-1 pl-1 border-l border-slate-300"
-              ref={forwardMenuRef}
+          <div
+            className="relative flex items-center gap-1 pl-1 border-l border-slate-300"
+            ref={forwardMenuRef}
+          >
+            <span className="hidden xl:inline text-xs font-medium text-slate-600 whitespace-nowrap">
+              เครื่องมือ PDF:
+            </span>
+            <button
+              type="button"
+              aria-expanded={showForwardMenu}
+              title="ใช้งานเครื่องมือ PDF กับไฟล์ในแท็บนี้โดยตรง (ผลลัพธ์จะเปิดในแท็บใหม่)"
+              onClick={() => setShowForwardMenu((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors cursor-pointer whitespace-nowrap ${
+                showForwardMenu
+                  ? 'bg-orange-50 text-[#F05A3C] border-orange-300'
+                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+              }`}
             >
-              <span className="hidden xl:inline text-xs font-medium text-slate-600 whitespace-nowrap">
-                ส่งต่อไฟล์ไปแก้ไข:
-              </span>
-              <button
-                type="button"
-                aria-expanded={showForwardMenu}
-                onClick={() => setShowForwardMenu((v) => !v)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors cursor-pointer whitespace-nowrap ${
-                  showForwardMenu
-                    ? 'bg-orange-50 text-[#F05A3C] border-orange-300'
-                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
-                }`}
-              >
-                <ArrowRight className="w-3.5 h-3.5 text-[#F05A3C]" />
-                <span className="xl:hidden">ส่งต่อ</span>
-                <span className="hidden xl:inline">เลือกเครื่องมือ</span>
-                <ChevronDown
-                  className={`w-3 h-3 transition-transform ${showForwardMenu ? 'rotate-180' : ''}`}
-                />
-              </button>
+              <Wrench className="w-3.5 h-3.5 text-[#F05A3C]" />
+              <span className="xl:hidden">เครื่องมือ</span>
+              <span className="hidden xl:inline">จัดการ / แก้ไข</span>
+              <ChevronDown
+                className={`w-3 h-3 transition-transform ${showForwardMenu ? 'rotate-180' : ''}`}
+              />
+            </button>
 
-              {showForwardMenu && (
-                <div className="absolute right-0 top-full mt-1.5 w-64 max-h-80 overflow-y-auto bg-white border border-slate-200 rounded-xl shadow-xl py-2 z-40">
-                  {(['organize', 'convert', 'edit'] as CategoryId[]).map((catId) => {
-                    const catTools = FORWARDABLE_TOOLS.filter((t) => t.category === catId);
-                    if (catTools.length === 0) return null;
-                    return (
-                      <div key={catId} className="px-2 py-1">
-                        <p className="px-2 py-1 text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
-                          {CATEGORIES[catId].title}
-                        </p>
-                        {catTools.map((targetTool) => (
-                          <button
-                            key={targetTool.id}
-                            type="button"
-                            onClick={() => {
-                              setShowForwardMenu(false);
-                              onForwardFile(targetTool.id, activeTab.file);
-                            }}
-                            className="w-full flex items-center gap-2.5 px-2.5 py-1.5 text-left text-xs sm:text-sm font-medium text-slate-700 hover:text-slate-900 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
-                          >
-                            <ToolIcon
-                              id={targetTool.id}
-                              name={targetTool.iconName}
-                              className="w-[18px] h-[18px] shrink-0"
-                            />
-                            <span className="truncate">{targetTool.name}</span>
-                          </button>
-                        ))}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
+            {showForwardMenu && (
+              <div className="absolute right-0 top-full mt-1.5 w-64 max-h-80 overflow-y-auto bg-white border border-slate-200 rounded-xl shadow-xl py-2 z-40">
+                <p className="px-3 pb-1.5 mb-1 text-[11px] text-slate-500 border-b border-slate-100">
+                  เลือกเครื่องมือใช้งานทันที (ผลลัพธ์จะเปิดขึ้นแท็บใหม่)
+                </p>
+                {(['organize', 'convert', 'edit'] as CategoryId[]).map((catId) => {
+                  const catTools = FORWARDABLE_TOOLS.filter((t) => t.category === catId);
+                  if (catTools.length === 0) return null;
+                  return (
+                    <div key={catId} className="px-2 py-1">
+                      <p className="px-2 py-1 text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
+                        {CATEGORIES[catId].title}
+                      </p>
+                      {catTools.map((targetTool) => (
+                        <button
+                          key={targetTool.id}
+                          type="button"
+                          onClick={() =>
+                            handleOpenToolInReader(targetTool.id, activeTab.file, activeTab.id)
+                          }
+                          className="w-full flex items-center gap-2.5 px-2.5 py-1.5 text-left text-xs sm:text-sm font-medium text-slate-700 hover:text-slate-900 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+                        >
+                          <ToolIcon
+                            id={targetTool.id}
+                            name={targetTool.iconName}
+                            className="w-[18px] h-[18px] shrink-0"
+                          />
+                          <span className="truncate">{targetTool.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1107,6 +1363,36 @@ export function PdfReaderTool({
           >
             ปิด
           </button>
+        </div>
+      )}
+
+      {/* Result tab notice */}
+      {readerBanner && (
+        <div
+          role="status"
+          className="bg-emerald-50 border-b border-emerald-200 px-4 py-2 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span className="truncate">{readerBanner}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleDownloadTab(activeTab)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition-colors cursor-pointer"
+            >
+              <Download className="w-3 h-3" />
+              <span>บันทึกไฟล์นี้</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setReaderBanner(null)}
+              className="text-emerald-700 font-semibold hover:underline px-1 cursor-pointer"
+            >
+              ปิด
+            </button>
+          </div>
         </div>
       )}
 
@@ -1227,8 +1513,148 @@ export function PdfReaderTool({
         </div>
       </div>
 
+      {/* Embedded Tool Overlay (keeps all open reader tabs intact) */}
+      {embeddedTool && embeddedToolDef && (
+        <div className="absolute inset-0 z-30 bg-slate-50 overflow-y-auto">
+          <ToolNavigationContext.Provider
+            value={{
+              isInsideReader: true,
+              onBackToReader: () => setEmbeddedTool(null),
+              onReaderResult: (res) => {
+                void handleEmbeddedToolResult(res, embeddedTool.sourceTabId);
+              },
+              forwardFile: (nextId, nextFile) => {
+                if (nextId === 'pdf-reader') {
+                  setEmbeddedTool(null);
+                  void openFilesAsTabs([nextFile], { markDirty: true });
+                } else {
+                  setEmbeddedTool({
+                    toolId: nextId,
+                    file: nextFile,
+                    sourceTabId: embeddedTool.sourceTabId,
+                    key: Date.now(),
+                  });
+                }
+              },
+            }}
+          >
+            <ToolRunner
+              key={embeddedTool.key}
+              tool={embeddedToolDef}
+              onBack={() => setEmbeddedTool(null)}
+              initialFile={embeddedTool.file}
+            />
+          </ToolNavigationContext.Provider>
+        </div>
+      )}
+
+      {/* Unsaved Changes Confirmation Modal (Tab Close / Close All) */}
+      {pendingCloseConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setPendingCloseConfirm(null)}
+        >
+          <div
+            className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-5 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-amber-100 text-amber-700 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-slate-900">
+                  มีไฟล์ที่แก้ไขแล้วยังไม่ได้บันทึก
+                </h3>
+                {pendingCloseConfirm.type === 'single' ? (
+                  <p className="mt-1 text-sm text-slate-600 break-words">
+                    ไฟล์{' '}
+                    <span className="font-semibold text-slate-900">
+                      "{pendingCloseConfirm.tab.file.name}"
+                    </span>{' '}
+                    มีการแก้ไขหรือแยกหน้าไว้และยังไม่ได้บันทึก หากปิดแท็บข้อมูลที่แก้ไขจะสูญหาย
+                  </p>
+                ) : (
+                  <div className="mt-1 text-sm text-slate-600 space-y-1.5">
+                    <p>
+                      มีไฟล์ที่แก้ไขแล้วยังไม่ได้บันทึกจำนวน{' '}
+                      <span className="font-semibold text-slate-900">
+                        {pendingCloseConfirm.dirtyTabs.length}
+                      </span>{' '}
+                      ไฟล์ หากปิดทั้งหมดข้อมูลที่ยังไม่บันทึกจะสูญหาย:
+                    </p>
+                    <ul className="list-disc pl-5 text-xs text-slate-700 max-h-24 overflow-y-auto space-y-0.5">
+                      {pendingCloseConfirm.dirtyTabs.map((t) => (
+                        <li key={t.id} className="truncate">
+                          {t.file.name}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setPendingCloseConfirm(null)}
+                className="px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = pendingCloseConfirm;
+                  setPendingCloseConfirm(null);
+                  if (target.type === 'single') {
+                    performCloseTab(target.tab.id);
+                  } else {
+                    performCloseAllTabs();
+                  }
+                }}
+                className="px-3.5 py-2 text-xs sm:text-sm font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg cursor-pointer"
+              >
+                ปิดโดยไม่บันทึก
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = pendingCloseConfirm;
+                  setPendingCloseConfirm(null);
+                  if (target.type === 'single') {
+                    handleDownloadTab(target.tab);
+                    performCloseTab(target.tab.id);
+                  } else {
+                    for (let i = 0; i < target.dirtyTabs.length; i++) {
+                      const t = target.dirtyTabs[i];
+                      triggerDownload(t.bytes, t.file.name, 'application/pdf');
+                      if (i < target.dirtyTabs.length - 1) {
+                        await new Promise((r) => window.setTimeout(r, 150));
+                      }
+                    }
+                    performCloseAllTabs();
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-xs cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>
+                  {pendingCloseConfirm.type === 'single'
+                    ? 'บันทึกและปิดแท็บ'
+                    : 'บันทึกทั้งหมดแล้วปิด'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Drag & drop overlay when dragging files over open reader */}
-      {isDraggingOverReader && (
+      {isDraggingOverReader && !embeddedTool && (
         <div className="absolute inset-0 z-50 bg-slate-900/60 backdrop-blur-[1px] flex items-center justify-center p-6 pointer-events-none">
           <div className="bg-white border-2 border-dashed border-[#F05A3C] rounded-2xl px-8 py-6 shadow-2xl flex flex-col items-center gap-2 text-center">
             <UploadCloud className="w-8 h-8 text-[#F05A3C]" />

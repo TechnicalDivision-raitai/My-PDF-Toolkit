@@ -18,6 +18,7 @@ import {
 import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
 import { useInitialFile } from '../../../hooks/useInitialFile';
+import { useToolNavigation } from '../../../contexts/ToolNavigationContext';
 
 interface Props {
   tool: ToolDefinition;
@@ -26,6 +27,9 @@ interface Props {
 }
 
 export function SplitTool({ tool, onBack, initialFile }: Props) {
+  const nav = useToolNavigation();
+  const isInsideReader = Boolean(nav?.isInsideReader);
+
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [numPages, setNumPages] = useState(0);
@@ -33,6 +37,7 @@ export function SplitTool({ tool, onBack, initialFile }: Props) {
   const [mode, setMode] = useState<'ranges' | 'all'>('ranges');
   const [rangeText, setRangeText] = useState('1-2, 3-4');
   const [mergeRangesIntoOne, setMergeRangesIntoOne] = useState(false);
+  const [deleteExtractedFromSource, setDeleteExtractedFromSource] = useState(false);
 
   // Full-size page reader modal inside SplitTool
   const [zoomPage, setZoomPage] = useState<number | null>(null);
@@ -147,6 +152,30 @@ export function SplitTool({ tool, onBack, initialFile }: Props) {
         });
       } else {
         const groups = parseSplitGroups(rangeText, numPages);
+        const extractedSet = new Set(groups.flat());
+        const remainingIndices: number[] = [];
+        for (let p = 1; p <= numPages; p++) {
+          if (!extractedSet.has(p)) remainingIndices.push(p - 1);
+        }
+
+        if (isInsideReader && deleteExtractedFromSource && remainingIndices.length === 0) {
+          setError('ไม่สามารถลบหน้าทั้งหมดออกจากเอกสารเดิมได้ (ต้องเหลืออย่างน้อย 1 หน้า)');
+          return;
+        }
+
+        const updatedSource =
+          isInsideReader && deleteExtractedFromSource && remainingIndices.length > 0
+            ? await (async () => {
+                const remainingDoc = await PDFDocument.create();
+                const copiedRemaining = await remainingDoc.copyPages(srcDoc, remainingIndices);
+                copiedRemaining.forEach((p) => remainingDoc.addPage(p));
+                return {
+                  bytes: await remainingDoc.save(),
+                  summary: `ลบออก ${extractedSet.size} หน้า (เหลือ ${remainingIndices.length} หน้า)`,
+                };
+              })()
+            : undefined;
+
         if (mergeRangesIntoOne || groups.length === 1) {
           const outDoc = await PDFDocument.create();
           const flatIndices = groups.flat().map((p) => p - 1);
@@ -159,6 +188,7 @@ export function SplitTool({ tool, onBack, initialFile }: Props) {
             filename: `${baseName}_split.pdf`,
             mimeType: 'application/pdf',
             summary: `ดึงออกมา ${flatIndices.length} หน้า เป็นไฟล์ PDF เดียว`,
+            updatedSource,
           });
         } else {
           const zip = new JSZip();
@@ -187,6 +217,7 @@ export function SplitTool({ tool, onBack, initialFile }: Props) {
             filename: `${baseName}_split_parts.zip`,
             mimeType: 'application/zip',
             summary: `แยกตามช่วงเป็น ${groups.length} ไฟล์ PDF ใน .ZIP`,
+            updatedSource,
           });
         }
       }
@@ -333,6 +364,18 @@ export function SplitTool({ tool, onBack, initialFile }: Props) {
                   />
                   <span>รวมช่วงหน้าที่เลือกทั้งหมดเป็นไฟล์ PDF เดียวกัน (ไม่แยกเป็นหลายไฟล์)</span>
                 </label>
+
+                {isInsideReader && (
+                  <label className="flex items-start gap-2.5 text-sm text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={deleteExtractedFromSource}
+                      onChange={(e) => setDeleteExtractedFromSource(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-orange-600 focus:ring-orange-500"
+                    />
+                    <span>ลบหน้าที่แยกออกจากเอกสารเดิม</span>
+                  </label>
+                )}
               </div>
             ) : (
               <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-600">

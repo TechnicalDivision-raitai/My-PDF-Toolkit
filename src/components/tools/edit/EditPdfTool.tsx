@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
   ArrowRight,
+  Bold,
   BookmarkCheck,
   ChevronDown,
   ChevronLeft,
@@ -8,28 +12,40 @@ import {
   ChevronUp,
   Circle,
   Eraser,
+  FilePenLine,
   Hand,
+  Highlighter,
   ImagePlus,
+  Italic,
+  Loader2,
   Maximize2,
   Minus,
   MoveHorizontal,
   PanelLeft,
   Pencil,
   PenTool,
+  Plus,
+  Redo2,
   RotateCcw,
   RotateCw,
   Save,
+  ScanText,
   Shapes,
   Signature,
+  Sparkles,
   Square,
+  Strikethrough,
   Trash2,
   Triangle,
   Type,
+  Underline,
+  Undo2,
   Upload,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { rgb } from 'pdf-lib';
 import { ToolDefinition } from '../../../types/tools';
 import {
   closePdfJsDocument,
@@ -39,7 +55,6 @@ import {
   PdfJsDoc,
   readFileAsBytes,
   renderPdfJsPageToDataUrl,
-  renderTextToPng,
   stripExtension,
 } from '../../../utils/pdfCore';
 import {
@@ -50,9 +65,30 @@ import {
   SHAPE_COLOR_PRESETS,
   ShapeKind,
 } from '../../../utils/pdfShapes';
+import {
+  CUSTOM_FONTS_STORAGE_KEY,
+  CustomUploadedFont,
+  DetectedTextBlock,
+  FONT_FAMILY_OPTIONS,
+  TEXT_BG_PRESETS,
+  TEXT_COLOR_PRESETS,
+  TextAlign,
+  TextDetectGranularity,
+  TextFontKey,
+  createCustomFontFromFile,
+  detectPageTextBlocks,
+  detectScannedTextBlocksWithGemini,
+  getFontCss,
+  hexToRgb01,
+  loadSavedCustomFonts,
+  registerCustomFontFace,
+  renderRichTextToPng,
+} from '../../../utils/pdfTextDetect';
 import { FileDropzone } from '../../FileDropzone';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
 import { useInitialFile } from '../../../hooks/useInitialFile';
+import { useToolNavigation } from '../../../contexts/ToolNavigationContext';
+import { useGeminiKey } from '../../../contexts/GeminiKeyContext';
 
 type OverlayItem =
   | {
@@ -62,9 +98,16 @@ type OverlayItem =
       xPct: number; // 0..1 from left
       yPct: number; // 0..1 from top
       text: string;
+      fontFamily: TextFontKey;
       fontSize: number;
       color: string;
+      bgColor: string | null;
       bold: boolean;
+      italic: boolean;
+      underline: boolean;
+      strikethrough: boolean;
+      align: TextAlign;
+      opacity: number;
     }
   | {
       id: string;
@@ -121,6 +164,12 @@ interface SavedSignature {
   createdAt: number;
 }
 
+interface EditorSnapshot {
+  overlays: OverlayItem[];
+  detectedByPage: Record<number, DetectedTextBlock[]>;
+}
+
+const MAX_HISTORY = 50;
 const SAVED_SIGNATURES_KEY = 'my-pdf-toolkit-saved-signatures-v1';
 
 function loadSavedSignaturesFromStorage(): SavedSignature[] {
@@ -144,6 +193,10 @@ function loadSavedSignaturesFromStorage(): SavedSignature[] {
 }
 
 export function EditPdfTool({ tool, onBack, initialFile }: Props) {
+  const nav = useToolNavigation();
+  const isInsideReader = Boolean(nav?.isInsideReader);
+  const { apiKey, hasKey, openSettings } = useGeminiKey();
+
   const [file, setFile] = useState<File | null>(null);
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [numPages, setNumPages] = useState(0);
@@ -170,14 +223,52 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   const pagePreviewCacheRef = useRef<
     Map<number, { dataUrl: string; width: number; height: number }>
   >(new Map());
+  const detectedPagesLoadedRef = useRef<Set<number>>(new Set());
   const viewportRef = useRef<HTMLDivElement>(null);
   const zoomMenuRef = useRef<HTMLDivElement>(null);
 
   const [overlays, setOverlays] = useState<OverlayItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
+  // Detected PDF text blocks state (for direct inline edit & delete)
+  const [detectedByPage, setDetectedByPage] = useState<Record<number, DetectedTextBlock[]>>({});
+  const [detectGranularity, setDetectGranularity] = useState<TextDetectGranularity>('word');
+  const detectGranularityRef = useRef<TextDetectGranularity>(detectGranularity);
+  detectGranularityRef.current = detectGranularity;
+  const [selectedDetectedId, setSelectedDetectedId] = useState<string | null>(null);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [isDetectingText, setIsDetectingText] = useState(false);
+  const [isOcrScanning, setIsOcrScanning] = useState(false);
+  const [textPopover, setTextPopover] = useState<'color' | 'bg' | 'opacity' | null>(null);
+  const textBarRef = useRef<HTMLDivElement>(null);
+
+  // Undo / Redo history stacks & refs (prevents stale closures in drag/keyboard handlers)
+  const [undoStack, setUndoStack] = useState<EditorSnapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<EditorSnapshot[]>([]);
+  const overlaysRef = useRef<OverlayItem[]>(overlays);
+  overlaysRef.current = overlays;
+  const detectedByPageRef = useRef<Record<number, DetectedTextBlock[]>>(detectedByPage);
+  detectedByPageRef.current = detectedByPage;
+  const undoStackRef = useRef<EditorSnapshot[]>(undoStack);
+  undoStackRef.current = undoStack;
+  const redoStackRef = useRef<EditorSnapshot[]>(redoStack);
+  redoStackRef.current = redoStack;
+  const preDragSnapshotRef = useRef<EditorSnapshot | null>(null);
+  const preResizeSnapshotRef = useRef<{ snapshot: EditorSnapshot; changed: boolean } | null>(null);
+  const typingSnapshotIdRef = useRef<string | null>(null);
+
+  // Custom uploaded fonts (.ttf / .otf / .woff / .woff2)
+  const [customFonts, setCustomFonts] = useState<CustomUploadedFont[]>(() =>
+    loadSavedCustomFonts(),
+  );
+  const customFontsRef = useRef<CustomUploadedFont[]>(customFonts);
+  customFontsRef.current = customFonts;
+  const [showFontModal, setShowFontModal] = useState(false);
+  const [fontUploadError, setFontUploadError] = useState<string | null>(null);
+  const [isFontUploading, setIsFontUploading] = useState(false);
+
   // Shape & Freehand drawing tool state
-  const [editorMode, setEditorMode] = useState<'select' | 'draw'>('select');
+  const [editorMode, setEditorMode] = useState<'select' | 'edit-text' | 'draw'>('edit-text');
   const [shapeMenuOpen, setShapeMenuOpen] = useState(false);
   const [colorPopover, setColorPopover] = useState<'fill' | 'stroke' | null>(null);
   const [opacityMenuOpen, setOpacityMenuOpen] = useState(false);
@@ -191,11 +282,18 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   const styleBarRef = useRef<HTMLDivElement>(null);
   const textInputRef = useRef<HTMLTextAreaElement>(null);
 
-  // Text creator state
+  // Text creator & default styling state
   const [newText, setNewText] = useState('ข้อความตัวอย่าง');
-  const [newFontSize, setNewFontSize] = useState(18);
+  const [newFontFamily, setNewFontFamily] = useState<TextFontKey>('th-sarabun');
+  const [newFontSize, setNewFontSize] = useState(16);
   const [newColor, setNewColor] = useState('#0f172a');
+  const [newBgColor, setNewBgColor] = useState<string | null>(null);
   const [newBold, setNewBold] = useState(false);
+  const [newItalic, setNewItalic] = useState(false);
+  const [newUnderline, setNewUnderline] = useState(false);
+  const [newStrikethrough, setNewStrikethrough] = useState(false);
+  const [newAlign, setNewAlign] = useState<TextAlign>('left');
+  const [newTextOpacity, setNewTextOpacity] = useState(1);
 
   // Signature pad & PNG library state
   const [showSigPad, setShowSigPad] = useState(false);
@@ -214,14 +312,16 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   const sigCanvasRef = useRef<HTMLCanvasElement>(null);
   const isDrawingSigRef = useRef(false);
 
-  // Dragging state on stage
+  // Dragging state on stage (shared for overlays & detected text blocks)
   const stageRef = useRef<HTMLDivElement>(null);
   const dragStateRef = useRef<{
+    targetType: 'overlay' | 'detected';
     id: string;
     startX: number;
     startY: number;
     origXPct: number;
     origYPct: number;
+    moved: boolean;
   } | null>(null);
 
   const [isProcessing, setIsProcessing] = useState(false);
@@ -231,10 +331,115 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   const [result, setResult] = useState<ProcessedResult | null>(null);
 
   useEffect(() => {
+    if (customFonts.length > 0) {
+      void Promise.all(customFonts.map((f) => registerCustomFontFace(f).catch(() => {})));
+    }
     return () => {
       void closePdfJsDocument(pdfJsRef.current);
     };
   }, []);
+
+  const captureSnapshot = (): EditorSnapshot => ({
+    overlays: overlaysRef.current,
+    detectedByPage: detectedByPageRef.current,
+  });
+
+  const pushUndoSnapshot = (snap?: EditorSnapshot) => {
+    const entry = snap ?? captureSnapshot();
+    setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), entry]);
+    setRedoStack([]);
+    typingSnapshotIdRef.current = null;
+  };
+
+  const ensureSessionSnapshot = (sessionId: string) => {
+    if (typingSnapshotIdRef.current === sessionId) return;
+    pushUndoSnapshot();
+    typingSnapshotIdRef.current = sessionId;
+  };
+
+  const handleUndo = () => {
+    const stack = undoStackRef.current;
+    if (stack.length === 0) return;
+    const target = stack[stack.length - 1];
+    const currentSnap = captureSnapshot();
+    setUndoStack(stack.slice(0, -1));
+    setRedoStack([...redoStackRef.current.slice(-(MAX_HISTORY - 1)), currentSnap]);
+    setOverlays(target.overlays);
+    setDetectedByPage(target.detectedByPage);
+    setEditingTextId(null);
+    typingSnapshotIdRef.current = null;
+    setResult(null);
+  };
+
+  const handleRedo = () => {
+    const stack = redoStackRef.current;
+    if (stack.length === 0) return;
+    const target = stack[stack.length - 1];
+    const currentSnap = captureSnapshot();
+    setRedoStack(stack.slice(0, -1));
+    setUndoStack([...undoStackRef.current.slice(-(MAX_HISTORY - 1)), currentSnap]);
+    setOverlays(target.overlays);
+    setDetectedByPage(target.detectedByPage);
+    setEditingTextId(null);
+    typingSnapshotIdRef.current = null;
+    setResult(null);
+  };
+
+  const persistCustomFonts = (next: CustomUploadedFont[]) => {
+    setCustomFonts(next);
+    try {
+      localStorage.setItem(CUSTOM_FONTS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      setFontUploadError('พื้นที่จัดเก็บฟอนต์ในเบราว์เซอร์เต็ม กรุณาลบฟอนต์เก่าบางรายการออกก่อน');
+    }
+  };
+
+  const handleUploadCustomFonts = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setFontUploadError(null);
+    setIsFontUploading(true);
+    try {
+      const added: CustomUploadedFont[] = [];
+      for (const f of Array.from(files)) {
+        const font = await createCustomFontFromFile(f);
+        added.push(font);
+      }
+      const next = [...added, ...customFonts];
+      persistCustomFonts(next);
+
+      const firstAdded = added[0];
+      if (firstAdded) {
+        if (selectedDetectedBlock) {
+          pushUndoSnapshot();
+          updateDetectedBlock(currentPage, selectedDetectedBlock.id, (b) => ({
+            ...b,
+            fontFamily: firstAdded.key,
+            status: b.status === 'deleted' ? 'deleted' : 'edited',
+          }));
+        } else if (selectedItem?.kind === 'text') {
+          pushUndoSnapshot();
+          updateSelectedOverlay((o) =>
+            o.kind === 'text' ? { ...o, fontFamily: firstAdded.key } : o,
+          );
+        } else {
+          setNewFontFamily(firstAdded.key);
+        }
+      }
+    } catch (err) {
+      setFontUploadError(err instanceof Error ? err.message : 'ไม่สามารถโหลดไฟล์ฟอนต์ได้');
+    } finally {
+      setIsFontUploading(false);
+    }
+  };
+
+  const deleteCustomFont = (fontId: string) => {
+    const target = customFonts.find((f) => f.id === fontId);
+    const next = customFonts.filter((f) => f.id !== fontId);
+    persistCustomFonts(next);
+    if (target && newFontFamily === target.key) {
+      setNewFontFamily('th-sarabun');
+    }
+  };
 
   useEffect(() => {
     setPageInput(String(currentPage));
@@ -270,7 +475,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   }, [zoomMenuOpen]);
 
   useEffect(() => {
-    if (!shapeMenuOpen && !colorPopover && !opacityMenuOpen) return;
+    if (!shapeMenuOpen && !colorPopover && !opacityMenuOpen && !textPopover) return;
     const handleOutside = (e: MouseEvent) => {
       if (shapeMenuOpen && shapeMenuRef.current && !shapeMenuRef.current.contains(e.target as Node)) {
         setShapeMenuOpen(false);
@@ -283,17 +488,84 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
         setColorPopover(null);
         setOpacityMenuOpen(false);
       }
+      if (
+        textPopover &&
+        textBarRef.current &&
+        !textBarRef.current.contains(e.target as Node)
+      ) {
+        setTextPopover(null);
+      }
     };
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
-  }, [shapeMenuOpen, colorPopover, opacityMenuOpen]);
+  }, [shapeMenuOpen, colorPopover, opacityMenuOpen, textPopover]);
 
-  const loadPagePreview = async (doc: PdfJsDoc, pageNum: number) => {
+  // Keyboard shortcuts (Ctrl+Z / Ctrl+Y Undo/Redo, Escape exits editing, Delete/Backspace removes selected)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        target?.isContentEditable;
+
+      if (e.key === 'Escape') {
+        setEditingTextId(null);
+        setTextPopover(null);
+        setColorPopover(null);
+        setOpacityMenuOpen(false);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !isTyping) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+          return;
+        }
+        if ((lower === 'z' && e.shiftKey) || lower === 'y') {
+          e.preventDefault();
+          handleRedo();
+          return;
+        }
+      }
+
+      if ((e.key === 'Delete' || e.key === 'Backspace') && !isTyping) {
+        if (selectedId) {
+          e.preventDefault();
+          pushUndoSnapshot();
+          setOverlays((prev) => prev.filter((o) => o.id !== selectedId));
+          setSelectedId(null);
+          setResult(null);
+        } else if (selectedDetectedId) {
+          e.preventDefault();
+          pushUndoSnapshot();
+          setDetectedByPage((prev) => ({
+            ...prev,
+            [currentPage]: (prev[currentPage] ?? []).map((b) =>
+              b.id === selectedDetectedId ? { ...b, status: 'deleted' } : b,
+            ),
+          }));
+          setEditingTextId(null);
+          setResult(null);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedId, selectedDetectedId, currentPage]);
+
+  const loadPagePreview = async (
+    doc: PdfJsDoc,
+    pageNum: number,
+  ): Promise<{ dataUrl: string; width: number; height: number }> => {
     const cached = pagePreviewCacheRef.current.get(pageNum);
     if (cached) {
       setPagePreviewUrl(cached.dataUrl);
       setPagePtSize({ width: cached.width, height: cached.height });
-      return;
+      return cached;
     }
 
     const page = await doc.getPage(pageNum);
@@ -307,6 +579,96 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
     pagePreviewCacheRef.current.set(pageNum, entry);
     setPagePreviewUrl(entry.dataUrl);
     setPagePtSize({ width: entry.width, height: entry.height });
+    return entry;
+  };
+
+  const runPageTextDetection = async (
+    doc: PdfJsDoc,
+    pageNum: number,
+    previewUrl?: string,
+    force = false,
+    granularityOverride?: TextDetectGranularity,
+  ) => {
+    if (!force && detectedPagesLoadedRef.current.has(pageNum)) return;
+    setIsDetectingText(true);
+    const activeGranularity = granularityOverride ?? detectGranularityRef.current;
+    try {
+      const blocks = await detectPageTextBlocks(
+        doc,
+        pageNum,
+        previewUrl,
+        customFontsRef.current,
+        activeGranularity,
+      );
+      detectedPagesLoadedRef.current.add(pageNum);
+      setDetectedByPage((prev) => {
+        if (!force && prev[pageNum]) return prev;
+        const existingDirty = (prev[pageNum] ?? []).filter((b) => b.status !== 'original');
+        return {
+          ...prev,
+          [pageNum]: force && existingDirty.length > 0 ? [...blocks, ...existingDirty] : blocks,
+        };
+      });
+    } catch {
+      // Non-fatal: keep editor usable even if text layer cannot be extracted
+    } finally {
+      setIsDetectingText(false);
+    }
+  };
+
+  const switchDetectGranularity = (next: TextDetectGranularity) => {
+    if (next === detectGranularity) return;
+    setDetectGranularity(next);
+    detectGranularityRef.current = next;
+    detectedPagesLoadedRef.current.clear();
+    setSelectedDetectedId(null);
+    setEditingTextId(null);
+    if (pdfJsRef.current) {
+      void runPageTextDetection(
+        pdfJsRef.current,
+        currentPage,
+        pagePreviewUrl ?? undefined,
+        true,
+        next,
+      );
+    }
+  };
+
+  const runAiOcrOnCurrentPage = async () => {
+    if (!pagePreviewUrl) return;
+    if (!hasKey) {
+      setError('การตรวจจับข้อความจากภาพสแกน (AI OCR) ต้องใช้ Gemini API Key กรุณาตั้งค่าคีย์ก่อนใช้งาน');
+      openSettings();
+      return;
+    }
+    setError(null);
+    setIsOcrScanning(true);
+    try {
+      const blocks = await detectScannedTextBlocksWithGemini({
+        apiKey,
+        pagePreviewDataUrl: pagePreviewUrl,
+        pageNumber: currentPage,
+        pagePtWidth: pagePtSize.width,
+        pagePtHeight: pagePtSize.height,
+      });
+      if (blocks.length === 0) {
+        setError('ไม่พบข้อความที่อ่านได้บนหน้านี้ กรุณาลองใหม่หรือใช้เครื่องมือเพิ่มข้อความโดยตรง');
+        return;
+      }
+      detectedPagesLoadedRef.current.add(currentPage);
+      setDetectedByPage((prev) => {
+        const preservedDirty = (prev[currentPage] ?? []).filter((b) => b.status !== 'original');
+        return {
+          ...prev,
+          [currentPage]: [...blocks, ...preservedDirty],
+        };
+      });
+      setEditorMode('edit-text');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ไม่สามารถสแกนข้อความจากหน้าเอกสารได้');
+    } finally {
+      setIsOcrScanning(false);
+    }
   };
 
   const handleFile = async (files: File[]) => {
@@ -325,6 +687,15 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
     try {
       await closePdfJsDocument(pdfJsRef.current);
       pagePreviewCacheRef.current.clear();
+      detectedPagesLoadedRef.current.clear();
+      setDetectedByPage({});
+      setUndoStack([]);
+      setRedoStack([]);
+      preDragSnapshotRef.current = null;
+      preResizeSnapshotRef.current = null;
+      typingSnapshotIdRef.current = null;
+      setSelectedDetectedId(null);
+      setEditingTextId(null);
 
       const data = await readFileAsBytes(f);
       const pdfJsDoc = await loadPdfJsDocument(data);
@@ -334,7 +705,8 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
       setZoomMode('fitWidth');
       setCustomZoom(1);
 
-      await loadPagePreview(pdfJsDoc, 1);
+      const firstEntry = await loadPagePreview(pdfJsDoc, 1);
+      void runPageTextDetection(pdfJsDoc, 1, firstEntry.dataUrl, true);
       setProgress(30);
       setProgressLabel('กำลังสร้างภาพย่อแต่ละหน้า...');
 
@@ -350,6 +722,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
       setBytes(data);
       setOverlays([]);
       setSelectedId(null);
+      setEditorMode('edit-text');
       setProgress(100);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ไม่สามารถเปิดไฟล์ PDF ได้');
@@ -364,11 +737,15 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
     if (!pdfJsRef.current || nextPage < 1 || nextPage > numPages) return;
     setCurrentPage(nextPage);
     setSelectedId(null);
-    await loadPagePreview(pdfJsRef.current, nextPage);
+    setSelectedDetectedId(null);
+    setEditingTextId(null);
+    const entry = await loadPagePreview(pdfJsRef.current, nextPage);
+    void runPageTextDetection(pdfJsRef.current, nextPage, entry.dataUrl);
   };
 
   const addTextOverlay = () => {
     if (!newText.trim()) return;
+    pushUndoSnapshot();
     const id = `txt-${Date.now()}`;
     setOverlays((prev) => [
       ...prev,
@@ -379,11 +756,20 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
         xPct: 0.15,
         yPct: 0.15,
         text: newText,
+        fontFamily: newFontFamily,
         fontSize: newFontSize,
         color: newColor,
+        bgColor: newBgColor,
         bold: newBold,
+        italic: newItalic,
+        underline: newUnderline,
+        strikethrough: newStrikethrough,
+        align: newAlign,
+        opacity: newTextOpacity,
       },
     ]);
+    setSelectedDetectedId(null);
+    setEditingTextId(null);
     setSelectedId(id);
     setResult(null);
   };
@@ -396,6 +782,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
       const dataUrl = reader.result as string;
       const img = new Image();
       img.onload = () => {
+        pushUndoSnapshot();
         const id = `img-${Date.now()}`;
         setOverlays((prev) => [
           ...prev,
@@ -429,6 +816,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   };
 
   const placeSignatureOverlay = (dataUrl: string, aspect: number, label: string) => {
+    pushUndoSnapshot();
     const id = `sig-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setOverlays((prev) => [
       ...prev,
@@ -652,6 +1040,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   } | null>(null);
 
   const addShapeOverlay = (shape: ShapeKind) => {
+    pushUndoSnapshot();
     const id = `shp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const isLinear = shape === 'line' || shape === 'arrow';
     const pageAspect = Math.max(0.4, pagePtSize.width / Math.max(1, pagePtSize.height));
@@ -686,13 +1075,37 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   const startDrag = (e: React.PointerEvent, item: OverlayItem) => {
     if (editorMode === 'draw') return;
     e.stopPropagation();
+    setSelectedDetectedId(null);
+    if (editingTextId && editingTextId !== item.id) setEditingTextId(null);
     setSelectedId(item.id);
+    preDragSnapshotRef.current = captureSnapshot();
     dragStateRef.current = {
+      targetType: 'overlay',
       id: item.id,
       startX: e.clientX,
       startY: e.clientY,
       origXPct: item.xPct,
       origYPct: item.yPct,
+      moved: false,
+    };
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  };
+
+  const startDetectedDrag = (e: React.PointerEvent, block: DetectedTextBlock) => {
+    if (editorMode === 'draw') return;
+    e.stopPropagation();
+    setSelectedId(null);
+    setSelectedDetectedId(block.id);
+    if (editingTextId && editingTextId !== block.id) setEditingTextId(null);
+    preDragSnapshotRef.current = captureSnapshot();
+    dragStateRef.current = {
+      targetType: 'detected',
+      id: block.id,
+      startX: e.clientX,
+      startY: e.clientY,
+      origXPct: block.xPct,
+      origYPct: block.yPct,
+      moved: false,
     };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   };
@@ -701,35 +1114,51 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
     const drag = dragStateRef.current;
     const stage = stageRef.current;
     if (!drag || !stage) return;
-    if (Math.abs(e.clientX - drag.startX) <= 2 && Math.abs(e.clientY - drag.startY) <= 2) {
+    if (Math.abs(e.clientX - drag.startX) <= 3 && Math.abs(e.clientY - drag.startY) <= 3) {
       return;
     }
+    drag.moved = true;
     const rect = stage.getBoundingClientRect();
     const dxPct = (e.clientX - drag.startX) / rect.width;
     const dyPct = (e.clientY - drag.startY) / rect.height;
+    const nextX = Math.min(0.95, Math.max(0, drag.origXPct + dxPct));
+    const nextY = Math.min(0.95, Math.max(0, drag.origYPct + dyPct));
 
-    setOverlays((prev) =>
-      prev.map((it) =>
-        it.id === drag.id
-          ? {
-              ...it,
-              xPct: Math.min(0.95, Math.max(0, drag.origXPct + dxPct)),
-              yPct: Math.min(0.95, Math.max(0, drag.origYPct + dyPct)),
-            }
-          : it,
-      ),
-    );
+    if (drag.targetType === 'overlay') {
+      setOverlays((prev) =>
+        prev.map((it) => (it.id === drag.id ? { ...it, xPct: nextX, yPct: nextY } : it)),
+      );
+    } else {
+      setDetectedByPage((prev) => ({
+        ...prev,
+        [currentPage]: (prev[currentPage] ?? []).map((b) =>
+          b.id === drag.id && b.status !== 'deleted'
+            ? { ...b, status: 'edited', xPct: nextX, yPct: nextY }
+            : b,
+        ),
+      }));
+    }
     setResult(null);
   };
 
-  const endDrag = () => {
+  const endDrag = (openInlineOnClickId?: string) => {
+    const drag = dragStateRef.current;
+    const preSnap = preDragSnapshotRef.current;
     dragStateRef.current = null;
+    preDragSnapshotRef.current = null;
+    if (drag?.moved && preSnap) {
+      pushUndoSnapshot(preSnap);
+    }
+    if (drag && !drag.moved && openInlineOnClickId) {
+      setEditingTextId(openInlineOnClickId);
+    }
   };
 
   const startResize = (e: React.PointerEvent, item: OverlayItem) => {
     if (item.kind === 'text') return;
     e.stopPropagation();
     setSelectedId(item.id);
+    preResizeSnapshotRef.current = { snapshot: captureSnapshot(), changed: false };
     resizeStateRef.current = {
       id: item.id,
       startX: e.clientX,
@@ -744,6 +1173,9 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
     const rs = resizeStateRef.current;
     const stage = stageRef.current;
     if (!rs || !stage) return;
+    if (preResizeSnapshotRef.current) {
+      preResizeSnapshotRef.current.changed = true;
+    }
     const rect = stage.getBoundingClientRect();
     const dxPct = (e.clientX - rs.startX) / rect.width;
     const dyPct = (e.clientY - rs.startY) / rect.height;
@@ -772,6 +1204,11 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
 
   const endResize = () => {
     resizeStateRef.current = null;
+    const preResize = preResizeSnapshotRef.current;
+    preResizeSnapshotRef.current = null;
+    if (preResize?.changed) {
+      pushUndoSnapshot(preResize.snapshot);
+    }
   };
 
   // Freehand drawing handlers directly on PDF stage
@@ -850,6 +1287,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
       y: (p.y - minY) / boxH,
     }));
 
+    pushUndoSnapshot();
     const id = `drw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setOverlays((prev) => [
       ...prev,
@@ -879,10 +1317,52 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
     setResult(null);
   };
 
+  const updateDetectedBlock = (
+    pageNum: number,
+    blockId: string,
+    updater: (b: DetectedTextBlock) => DetectedTextBlock,
+  ) => {
+    setDetectedByPage((prev) => ({
+      ...prev,
+      [pageNum]: (prev[pageNum] ?? []).map((b) => (b.id === blockId ? updater(b) : b)),
+    }));
+    setResult(null);
+  };
+
+  const deleteDetectedBlock = (pageNum: number, blockId: string, recordHistory = true) => {
+    if (recordHistory) pushUndoSnapshot();
+    updateDetectedBlock(pageNum, blockId, (b) => ({ ...b, status: 'deleted' }));
+    if (editingTextId === blockId) setEditingTextId(null);
+  };
+
+  const restoreDetectedBlock = (pageNum: number, blockId: string) => {
+    pushUndoSnapshot();
+    updateDetectedBlock(pageNum, blockId, (b) => ({
+      ...b,
+      status: 'original',
+      text: b.origText,
+      xPct: b.origXPct,
+      yPct: b.origYPct,
+      wPct: b.origWPct,
+      hPct: b.origHPct,
+      bgColor: null,
+      underline: false,
+      strikethrough: false,
+      opacity: 1,
+      align: 'left',
+    }));
+    if (editingTextId === blockId) setEditingTextId(null);
+  };
+
+  const dirtyDetectedBlocks = Object.values(detectedByPage)
+    .flat()
+    .filter((b) => b.status !== 'original');
+  const totalEditCount = overlays.length + dirtyDetectedBlocks.length;
+
   const handleSavePdf = async () => {
     if (!bytes || !file) return;
-    if (overlays.length === 0) {
-      setError('กรุณาเพิ่มข้อความ รูปภาพ รูปร่าง หรือลายเซ็นอย่างน้อย 1 รายการก่อนบันทึก');
+    if (totalEditCount === 0) {
+      setError('กรุณาแก้ไขข้อความ ลบข้อความ เพิ่มข้อความ รูปภาพ รูปร่าง หรือลายเซ็นอย่างน้อย 1 รายการก่อนบันทึก');
       return;
     }
 
@@ -890,12 +1370,68 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
     setResult(null);
     setIsProcessing(true);
     setProgress(10);
-    setProgressLabel('กำลังบันทึกข้อความ รูปร่าง และลายเซ็นลงในไฟล์ PDF...');
+    setProgressLabel('กำลังบันทึกการแก้ไข ข้อความ รูปร่าง และลายเซ็นลงในไฟล์ PDF...');
 
     try {
       const pdfDoc = await loadPdfLibDocument(bytes);
       const pdfPages = pdfDoc.getPages();
+      const totalSteps = Math.max(1, dirtyDetectedBlocks.length + overlays.length);
+      let completedSteps = 0;
 
+      // Pass 1: Mask out original PDF text for all deleted or edited detected blocks
+      for (const block of dirtyDetectedBlocks) {
+        const page = pdfPages[block.pageNumber - 1];
+        if (!page) continue;
+        const { width, height } = page.getSize();
+        const padX = detectGranularityRef.current === 'word' ? 0.6 : 1.3;
+        const padY = 0.8;
+        const maskW = block.origWPct * width + padX * 2;
+        const maskH = block.origHPct * height + padY * 2;
+        const maskX = Math.max(0, block.origXPct * width - padX);
+        const maskY = height - (block.origYPct + block.origHPct) * height - padY;
+        const { r, g, b } = hexToRgb01(block.maskColor);
+        page.drawRectangle({
+          x: maskX,
+          y: maskY,
+          width: maskW,
+          height: maskH,
+          color: rgb(r, g, b),
+          borderWidth: 0,
+        });
+      }
+
+      // Pass 2: Draw updated text for edited detected blocks
+      for (const block of dirtyDetectedBlocks) {
+        completedSteps++;
+        if (block.status === 'edited' && block.text.trim().length > 0) {
+          const page = pdfPages[block.pageNumber - 1];
+          if (page) {
+            const { width, height } = page.getSize();
+            const { pngBytes, ptWidth, ptHeight } = await renderRichTextToPng({
+              text: block.text,
+              fontSize: block.fontSize,
+              fontFamily: block.fontFamily,
+              customFonts: customFontsRef.current,
+              color: block.color,
+              bgColor: block.bgColor,
+              bold: block.bold,
+              italic: block.italic,
+              underline: block.underline,
+              strikethrough: block.strikethrough,
+              align: block.align,
+              opacity: block.opacity,
+              minPtWidth: block.wPct * width,
+            });
+            const embedded = await pdfDoc.embedPng(pngBytes);
+            const x = block.xPct * width;
+            const y = height - block.yPct * height - ptHeight;
+            page.drawImage(embedded, { x, y, width: ptWidth, height: ptHeight });
+          }
+        }
+        setProgress(10 + (completedSteps / totalSteps) * 80);
+      }
+
+      // Pass 3: Draw added overlays (text, images, shapes, freehand drawings)
       for (let i = 0; i < overlays.length; i++) {
         const item = overlays[i];
         const page = pdfPages[item.pageNumber - 1];
@@ -903,11 +1439,19 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
         const { width, height } = page.getSize();
 
         if (item.kind === 'text') {
-          const { pngBytes, ptWidth, ptHeight } = await renderTextToPng({
+          const { pngBytes, ptWidth, ptHeight } = await renderRichTextToPng({
             text: item.text,
             fontSize: item.fontSize,
+            fontFamily: item.fontFamily,
+            customFonts: customFontsRef.current,
             color: item.color,
+            bgColor: item.bgColor,
             bold: item.bold,
+            italic: item.italic,
+            underline: item.underline,
+            strikethrough: item.strikethrough,
+            align: item.align,
+            opacity: item.opacity,
           });
           const embedded = await pdfDoc.embedPng(pngBytes);
           const x = item.xPct * width;
@@ -968,7 +1512,8 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
             height: drawHeightPt,
           });
         }
-        setProgress(10 + ((i + 1) / overlays.length) * 80);
+        completedSteps++;
+        setProgress(10 + (completedSteps / totalSteps) * 80);
       }
 
       const outBytes = await pdfDoc.save();
@@ -977,7 +1522,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
         data: outBytes,
         filename: `${stripExtension(file.name)}_edited.pdf`,
         mimeType: 'application/pdf',
-        summary: `บันทึกการแก้ไขทั้งหมด ${overlays.length} รายการ`,
+        summary: `บันทึกการแก้ไขทั้งหมด ${totalEditCount} รายการ`,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ไม่สามารถบันทึกไฟล์ PDF ได้');
@@ -987,12 +1532,17 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   };
 
   const pageOverlays = overlays.filter((o) => o.pageNumber === currentPage);
+  const pageDetectedBlocks = detectedByPage[currentPage] ?? [];
   const selectedItem = overlays.find((o) => o.id === selectedId) || null;
+  const selectedDetectedBlock =
+    pageDetectedBlocks.find((b) => b.id === selectedDetectedId) || null;
 
   const safePtW = Math.max(1, pagePtSize.width);
   const safePtH = Math.max(1, pagePtSize.height);
   const maxFitW = Math.max(280, viewportSize.width - 40);
-  const maxFitH = Math.max(320, viewportSize.height - 88);
+  const windowFitH =
+    typeof window !== 'undefined' ? Math.max(380, window.innerHeight - 190) : 640;
+  const maxFitH = Math.max(320, Math.min(windowFitH, viewportSize.height - 48));
 
   const displayWidth =
     zoomMode === 'fitWidth'
@@ -1009,7 +1559,69 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   const isSelectedShape = selectedItem?.kind === 'shape';
   const isSelectedDrawing = selectedItem?.kind === 'drawing';
   const isSelectedVector = isSelectedShape || isSelectedDrawing;
+  const isSelectedOverlayText = selectedItem?.kind === 'text';
   const showFormatBar = editorMode === 'draw' || isSelectedVector;
+  const showTextFormatBar =
+    !showFormatBar &&
+    (editorMode === 'edit-text' || Boolean(selectedDetectedBlock) || isSelectedOverlayText);
+
+  const activeTextStyle = selectedDetectedBlock
+    ? selectedDetectedBlock
+    : selectedItem?.kind === 'text'
+      ? selectedItem
+      : {
+          fontFamily: newFontFamily,
+          fontSize: newFontSize,
+          color: newColor,
+          bgColor: newBgColor,
+          bold: newBold,
+          italic: newItalic,
+          underline: newUnderline,
+          strikethrough: newStrikethrough,
+          align: newAlign,
+          opacity: newTextOpacity,
+        };
+
+  type TextStylePatch = Partial<{
+    fontFamily: TextFontKey;
+    fontSize: number;
+    color: string;
+    bgColor: string | null;
+    bold: boolean;
+    italic: boolean;
+    underline: boolean;
+    strikethrough: boolean;
+    align: TextAlign;
+    opacity: number;
+  }>;
+
+  const applyTextStylePatch = (patch: TextStylePatch, recordHistory = true) => {
+    if (selectedDetectedBlock) {
+      if (recordHistory) pushUndoSnapshot();
+      updateDetectedBlock(currentPage, selectedDetectedBlock.id, (b) => ({
+        ...b,
+        ...patch,
+        status: b.status === 'deleted' ? 'deleted' : 'edited',
+      }));
+      return;
+    }
+    if (selectedItem?.kind === 'text') {
+      if (recordHistory) pushUndoSnapshot();
+      updateSelectedOverlay((o) => (o.kind === 'text' ? { ...o, ...patch } : o));
+      return;
+    }
+    if (patch.fontFamily !== undefined) setNewFontFamily(patch.fontFamily);
+    if (patch.fontSize !== undefined) setNewFontSize(patch.fontSize);
+    if (patch.color !== undefined) setNewColor(patch.color);
+    if (patch.bgColor !== undefined) setNewBgColor(patch.bgColor);
+    if (patch.bold !== undefined) setNewBold(patch.bold);
+    if (patch.italic !== undefined) setNewItalic(patch.italic);
+    if (patch.underline !== undefined) setNewUnderline(patch.underline);
+    if (patch.strikethrough !== undefined) setNewStrikethrough(patch.strikethrough);
+    if (patch.align !== undefined) setNewAlign(patch.align);
+    if (patch.opacity !== undefined) setNewTextOpacity(patch.opacity);
+  };
+
   const activeIsLinear =
     isSelectedShape && (selectedItem.shape === 'line' || selectedItem.shape === 'arrow');
 
@@ -1030,6 +1642,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
       setDefaultShapeStroke(fallbackStroke);
     }
     if (isSelectedShape) {
+      pushUndoSnapshot();
       updateSelectedOverlay((o) => {
         if (o.kind !== 'shape') return o;
         if (color === null && !o.strokeColor) {
@@ -1055,6 +1668,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
       setDefaultShapeFill('#22c55e');
     }
     if (isSelectedShape) {
+      pushUndoSnapshot();
       updateSelectedOverlay((o) =>
         o.kind === 'shape'
           ? {
@@ -1066,28 +1680,32 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
           : o,
       );
     } else if (isSelectedDrawing && color) {
+      pushUndoSnapshot();
       updateSelectedOverlay((o) => (o.kind === 'drawing' ? { ...o, strokeColor: color } : o));
     }
     setColorPopover(null);
   };
 
-  const setVectorStrokeWidth = (w: number) => {
+  const setVectorStrokeWidth = (w: number, recordHistory = true) => {
     const clamped = Math.min(24, Math.max(0, w));
     const drawClamped = Math.max(1, clamped);
     setDefaultStrokeWidth(drawClamped);
     if (isSelectedShape) {
+      if (recordHistory) pushUndoSnapshot();
       updateSelectedOverlay((o) => (o.kind === 'shape' ? { ...o, strokeWidth: clamped } : o));
     } else if (isSelectedDrawing) {
+      if (recordHistory) pushUndoSnapshot();
       updateSelectedOverlay((o) =>
         o.kind === 'drawing' ? { ...o, strokeWidth: drawClamped } : o,
       );
     }
   };
 
-  const setVectorOpacity = (op: number) => {
+  const setVectorOpacity = (op: number, recordHistory = true) => {
     const clamped = Math.min(1, Math.max(0.1, Number(op.toFixed(2))));
     setDefaultOpacity(clamped);
     if (isSelectedVector) {
+      if (recordHistory) pushUndoSnapshot();
       updateSelectedOverlay((o) =>
         o.kind === 'shape' || o.kind === 'drawing' ? { ...o, opacity: clamped } : o,
       );
@@ -1097,6 +1715,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
 
   const rotateSelectedVector = (deltaDeg: number) => {
     if (!isSelectedVector) return;
+    pushUndoSnapshot();
     updateSelectedOverlay((o) => {
       if (o.kind !== 'shape' && o.kind !== 'drawing') return o;
       const next = ((o.rotation + deltaDeg + 180) % 360 + 360) % 360 - 180;
@@ -1138,12 +1757,21 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
         file
           ? () => {
               pagePreviewCacheRef.current.clear();
+              detectedPagesLoadedRef.current.clear();
               setFile(null);
               setBytes(null);
               setThumbnails([]);
               setOverlays([]);
+              setDetectedByPage({});
+              setUndoStack([]);
+              setRedoStack([]);
+              preDragSnapshotRef.current = null;
+              preResizeSnapshotRef.current = null;
+              typingSnapshotIdRef.current = null;
               setSelectedId(null);
-              setEditorMode('select');
+              setSelectedDetectedId(null);
+              setEditingTextId(null);
+              setEditorMode('edit-text');
               setPagePreviewUrl(null);
               setResult(null);
               setError(null);
@@ -1155,15 +1783,15 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
         <FileDropzone
           accept=".pdf,application/pdf"
           category={tool.category}
-          title="วางไฟล์ PDF เพื่อเพิ่มข้อความ แทรกรูปภาพ รูปร่าง หรือเซ็นชื่อ"
+          title="วางไฟล์ PDF เพื่อแก้ไขข้อความ ลบข้อความเดิม แทรกรูปภาพ รูปร่าง หรือเซ็นชื่อ"
           onFilesSelected={handleFile}
         />
       ) : (
-        <div className="flex flex-col lg:flex-row gap-4 items-start">
-          {/* Left & Center: Wide Interactive Canvas + Thumbnail Sidebar */}
-          <div className="flex-1 min-w-0 w-full bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+        <div className="flex flex-col lg:flex-row gap-4 items-stretch">
+          {/* Left & Center: Full-Width & Full-Length Interactive Canvas + Thumbnail Sidebar */}
+          <div className="flex-1 min-w-0 w-full bg-white border border-slate-200 rounded-xl flex flex-col">
             {/* Slim Editor Top Bar + Mode Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-50/90 border-b border-slate-200">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-50/90 border-b border-slate-200 rounded-t-xl">
               <div className="flex items-center gap-2 min-w-0">
                 <button
                   type="button"
@@ -1182,14 +1810,40 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                 <span className="text-xs font-medium text-slate-700 truncate max-w-[130px] sm:max-w-[200px]">
                   {file.name}
                 </span>
+
+                {/* Undo / Redo Buttons */}
+                <div className="flex items-center gap-0.5 bg-white border border-slate-200 rounded-lg p-0.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={undoStack.length === 0}
+                    onClick={handleUndo}
+                    title="ย้อนกลับ (Ctrl+Z)"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                    <span className="hidden xl:inline">ย้อนกลับ</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={redoStack.length === 0}
+                    onClick={handleRedo}
+                    title="ทำซ้ำ (Ctrl+Y)"
+                    className="p-1.5 rounded-md text-slate-700 hover:bg-slate-100 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    <Redo2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
 
-              {/* Center Quick Editor Tool Strip (Hand / Text / Image / Draw / Shapes) */}
+              {/* Center Quick Editor Tool Strip (Select / Edit Detected Text / Add Text / Image / Draw / Shapes / Signature) */}
               <div className="flex items-center gap-0.5 bg-white border border-slate-200 rounded-lg p-0.5">
                 <button
                   type="button"
-                  onClick={() => setEditorMode('select')}
-                  title="เลือก / ย้ายตำแหน่ง"
+                  onClick={() => {
+                    setEditorMode('select');
+                    setEditingTextId(null);
+                  }}
+                  title="โหมดดู / ย้ายวัตถุอย่างเดียว (ซ่อนกรอบตรวจจับข้อความ)"
                   className={`p-1.5 rounded-md transition-colors cursor-pointer ${
                     editorMode === 'select'
                       ? 'bg-violet-50 text-violet-700'
@@ -1201,11 +1855,25 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
 
                 <button
                   type="button"
+                  onClick={() => setEditorMode('edit-text')}
+                  title="ตรวจจับและแก้ไข/ลบข้อความเดิมใน PDF โดยตรง"
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                    editorMode === 'edit-text'
+                      ? 'bg-sky-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <FilePenLine className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">แก้ไขข้อความ</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => {
-                    setEditorMode('select');
+                    setEditorMode('edit-text');
                     textInputRef.current?.focus();
                   }}
-                  title="เพิ่มข้อความ"
+                  title="เพิ่มข้อความใหม่ลงบนหน้า"
                   className="p-1.5 rounded-md text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer"
                 >
                   <Type className="w-4 h-4" />
@@ -1229,7 +1897,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
 
                 <button
                   type="button"
-                  onClick={() => setEditorMode((m) => (m === 'draw' ? 'select' : 'draw'))}
+                  onClick={() => setEditorMode((m) => (m === 'draw' ? 'edit-text' : 'draw'))}
                   title="วาดเส้นอิสระบนหน้ากระดาษ"
                   className={`p-1.5 rounded-md transition-colors cursor-pointer ${
                     editorMode === 'draw'
@@ -1340,6 +2008,448 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                 </button>
               </div>
             </div>
+
+            {/* Contextual Text Formatting Bar (Acrobat / iLovePDF Style) */}
+            {showTextFormatBar && (
+              <div
+                ref={textBarRef}
+                className="flex flex-wrap items-center gap-1.5 px-3 py-1.5 bg-white border-b border-slate-200 text-xs"
+              >
+                {/* Font Family + Upload Custom Font */}
+                <div className="inline-flex items-center gap-1">
+                  <select
+                    aria-label="แบบอักษร"
+                    value={activeTextStyle.fontFamily}
+                    onChange={(e) =>
+                      applyTextStylePatch({ fontFamily: e.target.value as TextFontKey })
+                    }
+                    className="px-2 py-1 border border-slate-200 rounded-md bg-white text-slate-700 font-medium focus:outline-none focus:ring-1 focus:ring-sky-500 max-w-[165px]"
+                  >
+                    {customFonts.length > 0 && (
+                      <optgroup label="ฟอนต์ที่คุณเพิ่มไว้">
+                        {customFonts.map((cf) => (
+                          <option key={cf.key} value={cf.key}>
+                            {cf.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <optgroup label="ฟอนต์ไทยและเอกสารมาตรฐาน">
+                      {FONT_FAMILY_OPTIONS.map((f) => (
+                        <option key={f.key} value={f.key}>
+                          {f.shortLabel}
+                        </option>
+                      ))}
+                    </optgroup>
+                  </select>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setFontUploadError(null);
+                      setShowFontModal(true);
+                    }}
+                    title="เพิ่มไฟล์ฟอนต์ (.ttf / .otf) เพื่อให้ตรงกับต้นฉบับ"
+                    className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 hover:text-sky-700 text-slate-700 font-medium transition-colors cursor-pointer shrink-0"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>ฟอนต์</span>
+                  </button>
+                </div>
+
+                {/* Font Size */}
+                <div className="inline-flex items-center border border-slate-200 rounded-md overflow-hidden bg-white">
+                  <span className="px-1.5 text-[11px] font-semibold text-slate-400 border-r border-slate-100">
+                    Aa
+                  </span>
+                  <input
+                    type="number"
+                    min={6}
+                    max={72}
+                    step={0.5}
+                    value={activeTextStyle.fontSize}
+                    onChange={(e) => {
+                      const targetKey = selectedDetectedBlock?.id ?? selectedItem?.id;
+                      if (targetKey) ensureSessionSnapshot(`toolbar-fs-${targetKey}`);
+                      applyTextStylePatch(
+                        { fontSize: Math.min(72, Math.max(6, Number(e.target.value) || 11)) },
+                        false,
+                      );
+                    }}
+                    onBlur={() => {
+                      typingSnapshotIdRef.current = null;
+                    }}
+                    className="w-12 px-1 py-1 font-mono text-center text-slate-700 focus:outline-none"
+                  />
+                </div>
+
+                <span className="h-4 w-px bg-slate-200" />
+
+                {/* B / I / U / S */}
+                <div className="inline-flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => applyTextStylePatch({ bold: !activeTextStyle.bold })}
+                    title="ตัวหนา"
+                    className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+                      activeTextStyle.bold
+                        ? 'bg-sky-100 text-sky-700 font-bold'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Bold className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => applyTextStylePatch({ italic: !activeTextStyle.italic })}
+                    title="ตัวเอียง"
+                    className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+                      activeTextStyle.italic
+                        ? 'bg-sky-100 text-sky-700'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Italic className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => applyTextStylePatch({ underline: !activeTextStyle.underline })}
+                    title="ขีดเส้นใต้"
+                    className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+                      activeTextStyle.underline
+                        ? 'bg-sky-100 text-sky-700'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Underline className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() =>
+                      applyTextStylePatch({ strikethrough: !activeTextStyle.strikethrough })
+                    }
+                    title="ขีดฆ่าข้อความ"
+                    className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+                      activeTextStyle.strikethrough
+                        ? 'bg-sky-100 text-sky-700'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Strikethrough className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <span className="h-4 w-px bg-slate-200" />
+
+                {/* Text Color Popover */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setTextPopover((p) => (p === 'color' ? null : 'color'))}
+                    title="สีตัวอักษร"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <span className="font-bold text-slate-800 leading-none">A</span>
+                    <span
+                      className="w-3.5 h-1.5 rounded-xs border border-slate-300"
+                      style={{ backgroundColor: activeTextStyle.color }}
+                    />
+                    <ChevronDown className="w-3 h-3 text-slate-400" />
+                  </button>
+
+                  {textPopover === 'color' && (
+                    <div className="absolute left-0 top-full mt-1.5 w-48 bg-white border border-slate-200 rounded-xl shadow-xl p-2.5 z-30 space-y-2">
+                      <span className="text-[11px] font-semibold text-slate-600 block">
+                        สีตัวอักษร
+                      </span>
+                      <div className="grid grid-cols-5 gap-1.5">
+                        {TEXT_COLOR_PRESETS.map((c) => (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => {
+                              applyTextStylePatch({ color: c });
+                              setTextPopover(null);
+                            }}
+                            className={`w-7 h-7 rounded-md border cursor-pointer ${
+                              activeTextStyle.color === c
+                                ? 'ring-2 ring-sky-600 border-white'
+                                : 'border-slate-300'
+                            }`}
+                            style={{ backgroundColor: c }}
+                          />
+                        ))}
+                      </div>
+                      <label className="flex items-center justify-between pt-1.5 border-t border-slate-100 text-[11px] text-slate-600 cursor-pointer">
+                        <span>กำหนดสีเอง:</span>
+                        <input
+                          type="color"
+                          value={activeTextStyle.color}
+                          onChange={(e) => applyTextStylePatch({ color: e.target.value })}
+                          className="w-8 h-6 rounded border border-slate-300 cursor-pointer"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                {/* Highlight / Background Color Popover */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setTextPopover((p) => (p === 'bg' ? null : 'bg'))}
+                    title="สีไฮไลต์ / พื้นหลังข้อความ"
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border cursor-pointer ${
+                      activeTextStyle.bgColor
+                        ? 'border-amber-300 bg-amber-50/70'
+                        : 'border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Highlighter className="w-3.5 h-3.5 text-slate-700" />
+                    <span
+                      className="w-3.5 h-3.5 rounded-xs border border-slate-300"
+                      style={{
+                        backgroundColor: activeTextStyle.bgColor ?? 'transparent',
+                        backgroundImage: !activeTextStyle.bgColor
+                          ? 'linear-gradient(45deg, #cbd5e1 25%, transparent 25%), linear-gradient(-45deg, #cbd5e1 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #cbd5e1 75%), linear-gradient(-45deg, transparent 75%, #cbd5e1 75%)'
+                          : undefined,
+                        backgroundSize: !activeTextStyle.bgColor ? '6px 6px' : undefined,
+                      }}
+                    />
+                    <ChevronDown className="w-3 h-3 text-slate-400" />
+                  </button>
+
+                  {textPopover === 'bg' && (
+                    <div className="absolute left-0 top-full mt-1.5 w-52 bg-white border border-slate-200 rounded-xl shadow-xl p-2.5 z-30 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-600">
+                          ไฮไลต์ / สีพื้นหลัง
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            applyTextStylePatch({ bgColor: null });
+                            setTextPopover(null);
+                          }}
+                          className="text-[11px] font-medium text-sky-600 hover:text-sky-800 cursor-pointer"
+                        >
+                          ไม่มีสีพื้น
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {TEXT_BG_PRESETS.map((c) => (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => {
+                              applyTextStylePatch({ bgColor: c });
+                              setTextPopover(null);
+                            }}
+                            className={`w-9 h-7 rounded-md border cursor-pointer ${
+                              activeTextStyle.bgColor === c
+                                ? 'ring-2 ring-sky-600 border-white'
+                                : 'border-slate-300'
+                            }`}
+                            style={{ backgroundColor: c }}
+                          />
+                        ))}
+                      </div>
+                      <label className="flex items-center justify-between pt-1.5 border-t border-slate-100 text-[11px] text-slate-600 cursor-pointer">
+                        <span>กำหนดสีเอง:</span>
+                        <input
+                          type="color"
+                          value={activeTextStyle.bgColor ?? '#fef08a'}
+                          onChange={(e) => applyTextStylePatch({ bgColor: e.target.value })}
+                          className="w-8 h-6 rounded border border-slate-300 cursor-pointer"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                {/* Alignment */}
+                <div className="inline-flex items-center border border-slate-200 rounded-md overflow-hidden">
+                  {(
+                    [
+                      { key: 'left' as TextAlign, icon: AlignLeft, title: 'ชิดซ้าย' },
+                      { key: 'center' as TextAlign, icon: AlignCenter, title: 'กึ่งกลาง' },
+                      { key: 'right' as TextAlign, icon: AlignRight, title: 'ชิดขวา' },
+                    ] as const
+                  ).map((a) => {
+                    const Icon = a.icon;
+                    return (
+                      <button
+                        key={a.key}
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => applyTextStylePatch({ align: a.key })}
+                        title={a.title}
+                        className={`p-1.5 transition-colors cursor-pointer ${
+                          activeTextStyle.align === a.key
+                            ? 'bg-sky-100 text-sky-700'
+                            : 'text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Opacity */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setTextPopover((p) => (p === 'opacity' ? null : 'opacity'))}
+                    title="ความทึบแสงข้อความ"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer font-mono text-slate-700"
+                  >
+                    <span>{Math.round(activeTextStyle.opacity * 100)}%</span>
+                    <ChevronDown className="w-3 h-3 text-slate-400" />
+                  </button>
+                  {textPopover === 'opacity' && (
+                    <div className="absolute left-0 top-full mt-1.5 w-24 bg-white border border-slate-200 rounded-lg shadow-xl py-1 z-30">
+                      {[1, 0.85, 0.7, 0.5, 0.25].map((op) => (
+                        <button
+                          key={op}
+                          type="button"
+                          onClick={() => {
+                            applyTextStylePatch({ opacity: op });
+                            setTextPopover(null);
+                          }}
+                          className="w-full text-left px-3 py-1 font-mono hover:bg-slate-100 text-slate-700 cursor-pointer"
+                        >
+                          {Math.round(op * 100)}%
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Right section: Word/Phrase detection toggle + status + AI OCR fallback + Delete/Restore */}
+                <div className="ml-auto flex items-center gap-1.5">
+                  <div
+                    className="inline-flex items-center border border-slate-200 rounded-md overflow-hidden bg-slate-50"
+                    title="เลือกว่าจะคลิกแก้เฉพาะคำ/ตัวเลข หรือเลือกทั้งประโยค"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => switchDetectGranularity('word')}
+                      className={`px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                        detectGranularity === 'word'
+                          ? 'bg-sky-600 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      แก้ทีละคำ/ตัวเลข
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchDetectGranularity('phrase')}
+                      className={`px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                        detectGranularity === 'phrase'
+                          ? 'bg-sky-600 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      ทั้งประโยค
+                    </button>
+                  </div>
+
+                  {isDetectingText ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-sky-700 px-2 py-1 bg-sky-50 rounded-md">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>กำลังตรวจจับข้อความ...</span>
+                    </span>
+                  ) : pageDetectedBlocks.length === 0 ? (
+                    <button
+                      type="button"
+                      disabled={isOcrScanning}
+                      onClick={() => void runAiOcrOnCurrentPage()}
+                      title="สำหรับไฟล์ PDF แบบสแกน/รูปภาพ ใช้ Gemini AI ตรวจจับตำแหน่งข้อความ"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      {isOcrScanning ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      <span>สแกนหาข้อความ (AI OCR)</span>
+                    </button>
+                  ) : (
+                    <span className="hidden xl:inline-flex items-center gap-1 text-[11px] text-slate-500 px-2 py-0.5 bg-slate-100 rounded-md">
+                      <ScanText className="w-3 h-3 text-sky-600" />
+                      <span>ตรวจพบ {pageDetectedBlocks.length} จุด</span>
+                    </span>
+                  )}
+
+                  {selectedDetectedBlock && (
+                    selectedDetectedBlock.status === 'deleted' ? (
+                      <button
+                        type="button"
+                        onClick={() => restoreDetectedBlock(currentPage, selectedDetectedBlock.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 font-medium cursor-pointer"
+                      >
+                        <Undo2 className="w-3.5 h-3.5" />
+                        <span>กู้คืน</span>
+                      </button>
+                    ) : (
+                      <>
+                        {selectedDetectedBlock.status === 'edited' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              restoreDetectedBlock(currentPage, selectedDetectedBlock.id)
+                            }
+                            title="คืนค่าข้อความต้นฉบับ"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                          >
+                            <Undo2 className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">คืนค่าเดิม</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            deleteDetectedBlock(currentPage, selectedDetectedBlock.id)
+                          }
+                          title="ลบข้อความนี้ออกจาก PDF"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-red-50 hover:bg-red-100 border border-red-200 text-red-600 font-medium cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">ลบ</span>
+                        </button>
+                      </>
+                    )
+                  )}
+
+                  {isSelectedOverlayText && selectedItem && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushUndoSnapshot();
+                        setOverlays((prev) => prev.filter((o) => o.id !== selectedItem.id));
+                        setSelectedId(null);
+                        setEditingTextId(null);
+                        setResult(null);
+                      }}
+                      title="ลบข้อความที่เลือก"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-red-50 hover:bg-red-100 border border-red-200 text-red-600 font-medium cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">ลบ</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Contextual Shape & Drawing Style Bar (matches reference formatting bar) */}
             {showFormatBar && (
@@ -1624,7 +2734,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                   {editorMode === 'draw' && (
                     <button
                       type="button"
-                      onClick={() => setEditorMode('select')}
+                      onClick={() => setEditorMode('edit-text')}
                       className="px-2.5 py-1 rounded-md bg-violet-600 hover:bg-violet-700 text-white font-medium cursor-pointer"
                     >
                       เสร็จสิ้นการวาด
@@ -1648,14 +2758,22 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
               </div>
             )}
 
-            {/* Editor Split Body: Left Thumbnails + Wide Scrollable Canvas + Floating Controls */}
-            <div className="relative flex h-[76vh] min-h-[540px] bg-slate-200/75 overflow-hidden">
+            {/* Editor Split Body: Left Thumbnails + Full-Length Stage + Sticky Controls */}
+            <div className="relative flex flex-1 min-h-[75vh] bg-slate-200/75 rounded-b-xl">
               {/* Collapsible Left Thumbnail Strip */}
               {showThumbSidebar && (
-                <div className="w-24 sm:w-28 shrink-0 bg-slate-100 border-r border-slate-200 overflow-y-auto p-2 space-y-2.5">
+                <div
+                  className={`w-24 sm:w-28 shrink-0 bg-slate-100 border-r border-slate-200 rounded-bl-xl p-2 space-y-2.5 self-start sticky max-h-[calc(100vh-9rem)] overflow-y-auto ${
+                    isInsideReader ? 'top-2' : 'top-18'
+                  }`}
+                >
                   {Array.from({ length: numPages }, (_, i) => i + 1).map((pageNum) => {
                     const isActive = pageNum === currentPage;
-                    const itemCount = overlays.filter((o) => o.pageNumber === pageNum).length;
+                    const dirtyCount = (detectedByPage[pageNum] ?? []).filter(
+                      (b) => b.status !== 'original',
+                    ).length;
+                    const itemCount =
+                      overlays.filter((o) => o.pageNumber === pageNum).length + dirtyCount;
                     const thumbUrl = thumbnails[pageNum - 1];
                     return (
                       <button
@@ -1719,19 +2837,31 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                 )}
               </button>
 
-              {/* Wide Scrollable Document Stage */}
+              {/* Wide Document Stage (expands to full page width & height) */}
               <div
                 ref={viewportRef}
                 onClick={(e) => {
-                  if (e.target === e.currentTarget && editorMode !== 'draw') setSelectedId(null);
+                  if (e.target === e.currentTarget && editorMode !== 'draw') {
+                    setSelectedId(null);
+                    setSelectedDetectedId(null);
+                    setEditingTextId(null);
+                  }
                 }}
-                className="flex-1 min-w-0 overflow-auto p-4 sm:p-5 pb-20"
+                className="flex-1 min-w-0 flex flex-col justify-between p-4 sm:p-5"
               >
-                <div className="min-w-full w-fit flex justify-center">
-                  {pagePreviewUrl && (
+                <div className="w-full overflow-x-auto">
+                  <div className="min-w-full w-fit flex justify-center">
+                    {pagePreviewUrl && (
                     <div
                       ref={stageRef}
-                      onPointerDown={onStagePointerDown}
+                      onPointerDown={(e) => {
+                        if (e.target === e.currentTarget && editorMode !== 'draw') {
+                          setSelectedId(null);
+                          setSelectedDetectedId(null);
+                          setEditingTextId(null);
+                        }
+                        onStagePointerDown(e);
+                      }}
                       onPointerMove={onStagePointerMove}
                       onPointerUp={finalizeStageDrawing}
                       onPointerCancel={finalizeStageDrawing}
@@ -1747,6 +2877,188 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                         className="w-full h-auto block pointer-events-none"
                       />
 
+                      {/* Detected PDF Text Blocks: Mask original text when edited/deleted or currently typing inline */}
+                      {pageDetectedBlocks.map((block) => {
+                        const isSelected =
+                          selectedDetectedId === block.id && editorMode !== 'draw';
+                        const isEditing =
+                          editingTextId === block.id &&
+                          editorMode !== 'draw' &&
+                          block.status !== 'deleted';
+                        const showMask =
+                          block.status === 'deleted' ||
+                          block.status === 'edited' ||
+                          isEditing;
+                        const textPx = Math.max(7, block.fontSize * ptScale);
+                        const decorParts: string[] = [];
+                        if (block.underline) decorParts.push('underline');
+                        if (block.strikethrough) decorParts.push('line-through');
+
+                        return (
+                          <React.Fragment key={block.id}>
+                            {/* Seamless background mask over original text bounding box */}
+                            {showMask && (
+                              <div
+                                onClick={(e) => {
+                                  if (editorMode !== 'edit-text') return;
+                                  e.stopPropagation();
+                                  setSelectedId(null);
+                                  setSelectedDetectedId(block.id);
+                                }}
+                                title={
+                                  block.status === 'deleted' && editorMode === 'edit-text'
+                                    ? 'ข้อความถูกลบ — คลิกเพื่อกู้คืน'
+                                    : undefined
+                                }
+                                style={{
+                                  left: `calc(${block.origXPct * 100}% - 0.6px)`,
+                                  top: `calc(${block.origYPct * 100}% - 0.8px)`,
+                                  width: `calc(${block.origWPct * 100}% + 1.2px)`,
+                                  height: `calc(${block.origHPct * 100}% + 1.6px)`,
+                                  backgroundColor: block.maskColor,
+                                }}
+                                className={`absolute ${
+                                  block.status === 'deleted'
+                                    ? editorMode === 'edit-text'
+                                      ? isSelected
+                                        ? 'ring-2 ring-red-500 border border-dashed border-red-400 cursor-pointer z-[5]'
+                                        : 'border border-dashed border-red-300/60 hover:border-red-500 cursor-pointer z-[2]'
+                                      : 'pointer-events-none z-[1]'
+                                    : 'pointer-events-none z-[1]'
+                                }`}
+                              >
+                                {block.status === 'deleted' &&
+                                  isSelected &&
+                                  editorMode === 'edit-text' && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        restoreDetectedBlock(currentPage, block.id);
+                                      }}
+                                      title="กู้คืนข้อความเดิม"
+                                      className="absolute -top-6 left-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-medium shadow-sm whitespace-nowrap cursor-pointer z-20"
+                                    >
+                                      <Undo2 className="w-2.5 h-2.5" />
+                                      <span>กู้คืนข้อความ</span>
+                                    </button>
+                                  )}
+                              </div>
+                            )}
+
+                            {/* Interactive / Editable Detected Text Layer */}
+                            {block.status !== 'deleted' &&
+                              (editorMode === 'edit-text' || block.status === 'edited') && (
+                                <div
+                                  onClick={(e) => {
+                                    if (editorMode === 'draw') return;
+                                    e.stopPropagation();
+                                  }}
+                                  onPointerDown={(e) => startDetectedDrag(e, block)}
+                                  onPointerMove={moveDrag}
+                                  onPointerUp={() => endDrag(block.id)}
+                                  onPointerCancel={() => endDrag()}
+                                  style={{
+                                    left: `${block.xPct * 100}%`,
+                                    top: `${block.yPct * 100}%`,
+                                    minWidth: `${block.wPct * 100}%`,
+                                    minHeight: `${block.hPct * 100}%`,
+                                    pointerEvents: editorMode === 'draw' ? 'none' : 'auto',
+                                  }}
+                                  className={`absolute rounded-[2px] transition-colors touch-none ${
+                                    isEditing
+                                      ? 'ring-2 ring-sky-600 z-20 cursor-text'
+                                      : isSelected
+                                        ? 'ring-2 ring-sky-600 bg-sky-50/15 z-10 cursor-move'
+                                        : editorMode === 'edit-text'
+                                          ? 'border border-dashed border-sky-400/45 hover:border-sky-600 hover:bg-sky-500/8 z-[3] cursor-pointer'
+                                          : 'hover:ring-1 hover:ring-sky-400 z-[4] cursor-move'
+                                  }`}
+                                >
+                                  {(isSelected || isEditing) && (
+                                    <button
+                                      type="button"
+                                      title="ลบข้อความนี้ออกจาก PDF"
+                                      onPointerDown={(e) => e.stopPropagation()}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        deleteDetectedBlock(currentPage, block.id);
+                                      }}
+                                      className="absolute -top-2.5 -right-2.5 w-5 h-5 rounded-full bg-sky-600 hover:bg-red-600 text-white flex items-center justify-center shadow-xs cursor-pointer z-30 transition-colors"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  )}
+
+                                  {isEditing ? (
+                                    <textarea
+                                      autoFocus
+                                      rows={Math.max(1, block.text.split('\n').length)}
+                                      value={block.text}
+                                      onPointerDown={(e) => e.stopPropagation()}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        ensureSessionSnapshot(`inline-${block.id}`);
+                                        updateDetectedBlock(currentPage, block.id, (b) => ({
+                                          ...b,
+                                          text: val,
+                                          status: val !== b.origText ? 'edited' : b.status,
+                                        }));
+                                      }}
+                                      onBlur={() => {
+                                        typingSnapshotIdRef.current = null;
+                                        setEditingTextId((cur) =>
+                                          cur === block.id ? null : cur,
+                                        );
+                                        if (block.text.trim().length === 0) {
+                                          deleteDetectedBlock(currentPage, block.id, false);
+                                        }
+                                      }}
+                                      style={{
+                                        fontFamily: getFontCss(block.fontFamily, customFonts),
+                                        fontSize: `${textPx}px`,
+                                        fontWeight: block.bold ? 700 : 400,
+                                        fontStyle: block.italic ? 'italic' : 'normal',
+                                        textDecoration: decorParts.join(' ') || 'none',
+                                        color: block.color,
+                                        backgroundColor: block.bgColor ?? block.maskColor,
+                                        textAlign: block.align,
+                                        opacity: block.opacity,
+                                        lineHeight: 1.32,
+                                        minWidth: `${Math.max(48, block.wPct * displayWidth)}px`,
+                                      }}
+                                      className="w-full px-0 py-0 border-0 outline-none resize-none overflow-hidden block"
+                                    />
+                                  ) : block.status === 'edited' ? (
+                                    <div
+                                      onDoubleClick={(e) => {
+                                        e.stopPropagation();
+                                        setEditingTextId(block.id);
+                                      }}
+                                      style={{
+                                        fontFamily: getFontCss(block.fontFamily, customFonts),
+                                        fontSize: `${textPx}px`,
+                                        fontWeight: block.bold ? 700 : 400,
+                                        fontStyle: block.italic ? 'italic' : 'normal',
+                                        textDecoration: decorParts.join(' ') || 'none',
+                                        color: block.color,
+                                        backgroundColor: block.bgColor ?? 'transparent',
+                                        textAlign: block.align,
+                                        opacity: block.opacity,
+                                        lineHeight: 1.32,
+                                        whiteSpace: 'pre-wrap',
+                                      }}
+                                      className={block.bgColor ? 'px-0.5' : 'px-0'}
+                                    >
+                                      {block.text}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              )}
+                          </React.Fragment>
+                        );
+                      })}
+
                       {pageOverlays.map((item) => {
                         const isSelected = item.id === selectedId && editorMode !== 'draw';
                         const isBoxSized =
@@ -1755,6 +3067,8 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                         const boxH = isBoxSized ? item.hPct * displayHeight : 0;
                         const strokePx =
                           isBoxSized ? item.strokeWidth * ptScale : 0;
+                        const isEditingOverlayText =
+                          item.kind === 'text' && editingTextId === item.id;
 
                         return (
                           <div
@@ -1765,8 +3079,8 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                             }}
                             onPointerDown={(e) => startDrag(e, item)}
                             onPointerMove={moveDrag}
-                            onPointerUp={endDrag}
-                            onPointerCancel={endDrag}
+                            onPointerUp={() => endDrag()}
+                            onPointerCancel={() => endDrag()}
                             style={{
                               left: `${item.xPct * 100}%`,
                               top: `${item.yPct * 100}%`,
@@ -1780,13 +3094,15 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                                   : undefined,
                               pointerEvents: editorMode === 'draw' ? 'none' : 'auto',
                             }}
-                            className={`absolute cursor-move touch-none ${
+                            className={`absolute touch-none ${
+                              isEditingOverlayText ? 'cursor-text' : 'cursor-move'
+                            } ${
                               item.kind === 'text' ? 'px-1 py-0.5 rounded' : ''
                             } ${
                               isSelected
                                 ? 'ring-2 ring-violet-600 bg-violet-50/15 z-10'
                                 : editorMode !== 'draw'
-                                  ? 'hover:ring-1 hover:ring-violet-400'
+                                  ? 'hover:ring-1 hover:ring-violet-400 z-[6]'
                                   : ''
                             }`}
                           >
@@ -1798,8 +3114,10 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                                   onPointerDown={(e) => e.stopPropagation()}
                                   onClick={(e) => {
                                     e.stopPropagation();
+                                    pushUndoSnapshot();
                                     setOverlays((prev) => prev.filter((o) => o.id !== item.id));
                                     setSelectedId(null);
+                                    if (editingTextId === item.id) setEditingTextId(null);
                                     setResult(null);
                                   }}
                                   className="absolute -top-2.5 -right-2.5 w-5 h-5 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center shadow-xs cursor-pointer z-20"
@@ -1821,17 +3139,75 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                             )}
 
                             {item.kind === 'text' ? (
-                              <div
-                                style={{
-                                  color: item.color,
-                                  fontSize: `${Math.max(6, item.fontSize * ptScale)}px`,
-                                  fontWeight: item.bold ? 700 : 500,
-                                  lineHeight: 1.35,
-                                  whiteSpace: 'pre-wrap',
-                                }}
-                              >
-                                {item.text}
-                              </div>
+                              (() => {
+                                const decorParts: string[] = [];
+                                if (item.underline) decorParts.push('underline');
+                                if (item.strikethrough) decorParts.push('line-through');
+                                const textPx = Math.max(6, item.fontSize * ptScale);
+                                if (isEditingOverlayText) {
+                                  return (
+                                    <textarea
+                                      autoFocus
+                                      rows={Math.max(1, item.text.split('\n').length)}
+                                      value={item.text}
+                                      onPointerDown={(e) => e.stopPropagation()}
+                                      onChange={(e) => {
+                                        ensureSessionSnapshot(`overlay-${item.id}`);
+                                        setOverlays((prev) =>
+                                          prev.map((o) =>
+                                            o.id === item.id && o.kind === 'text'
+                                              ? { ...o, text: e.target.value }
+                                              : o,
+                                          ),
+                                        );
+                                        setResult(null);
+                                      }}
+                                      onBlur={() => {
+                                        typingSnapshotIdRef.current = null;
+                                        setEditingTextId((cur) => (cur === item.id ? null : cur));
+                                      }}
+                                      style={{
+                                        fontFamily: getFontCss(item.fontFamily, customFonts),
+                                        color: item.color,
+                                        backgroundColor: item.bgColor ?? 'rgba(255,255,255,0.9)',
+                                        fontSize: `${textPx}px`,
+                                        fontWeight: item.bold ? 700 : 400,
+                                        fontStyle: item.italic ? 'italic' : 'normal',
+                                        textDecoration: decorParts.join(' ') || 'none',
+                                        textAlign: item.align,
+                                        opacity: item.opacity,
+                                        lineHeight: 1.32,
+                                        minWidth: '110px',
+                                      }}
+                                      className="px-1 py-0 border-0 outline-none resize-none overflow-hidden rounded"
+                                    />
+                                  );
+                                }
+                                return (
+                                  <div
+                                    onDoubleClick={(e) => {
+                                      e.stopPropagation();
+                                      setEditingTextId(item.id);
+                                    }}
+                                    title="ดับเบิลคลิกเพื่อแก้ไขข้อความบนหน้า"
+                                    style={{
+                                      fontFamily: getFontCss(item.fontFamily, customFonts),
+                                      color: item.color,
+                                      backgroundColor: item.bgColor ?? 'transparent',
+                                      fontSize: `${textPx}px`,
+                                      fontWeight: item.bold ? 700 : 400,
+                                      fontStyle: item.italic ? 'italic' : 'normal',
+                                      textDecoration: decorParts.join(' ') || 'none',
+                                      textAlign: item.align,
+                                      opacity: item.opacity,
+                                      lineHeight: 1.32,
+                                      whiteSpace: 'pre-wrap',
+                                    }}
+                                  >
+                                    {item.text}
+                                  </div>
+                                );
+                              })()
                             ) : item.kind === 'image' ? (
                               <img
                                 src={item.dataUrl}
@@ -1988,130 +3364,132 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                       )}
                     </div>
                   )}
-                </div>
-              </div>
-
-              {/* Floating Bottom Page & Zoom Control Bar */}
-              <div className="pointer-events-none absolute bottom-3 left-0 right-0 z-20 flex justify-center px-3">
-                <div className="pointer-events-auto inline-flex items-center gap-1 sm:gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/95 text-white shadow-lg border border-slate-700/80 backdrop-blur-xs">
-                  <button
-                    type="button"
-                    disabled={currentPage <= 1}
-                    onClick={() => void changePage(currentPage - 1)}
-                    title="หน้าก่อนหน้า"
-                    className="p-1 rounded hover:bg-slate-700 disabled:opacity-35 cursor-pointer"
-                  >
-                    <ChevronUp className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={currentPage >= numPages}
-                    onClick={() => void changePage(currentPage + 1)}
-                    title="หน้าถัดไป"
-                    className="p-1 rounded hover:bg-slate-700 disabled:opacity-35 cursor-pointer"
-                  >
-                    <ChevronDown className="w-4 h-4" />
-                  </button>
-
-                  <div className="flex items-center gap-1 text-xs font-mono tabular-nums px-1">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={pageInput}
-                      onChange={(e) => setPageInput(e.target.value)}
-                      onBlur={commitPageInput}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          commitPageInput();
-                          (e.currentTarget as HTMLInputElement).blur();
-                        }
-                      }}
-                      className="w-9 px-1.5 py-0.5 text-center bg-slate-700 text-white rounded border border-slate-600 focus:outline-none focus:border-violet-400"
-                    />
-                    <span className="text-slate-300">/ {numPages}</span>
                   </div>
+                </div>
 
-                  <span className="h-4 w-px bg-slate-600 mx-0.5" />
-
-                  <button
-                    type="button"
-                    onClick={() => applyZoomFactor(effectiveZoom - 0.15)}
-                    title="ย่อ (-15%)"
-                    className="p-1 rounded hover:bg-slate-700 cursor-pointer"
-                  >
-                    <ZoomOut className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyZoomFactor(effectiveZoom + 0.15)}
-                    title="ขยาย (+15%)"
-                    className="p-1 rounded hover:bg-slate-700 cursor-pointer"
-                  >
-                    <ZoomIn className="w-4 h-4" />
-                  </button>
-
-                  <div ref={zoomMenuRef} className="relative">
+                {/* Sticky Bottom Page & Zoom Control Bar */}
+                <div className="pointer-events-none sticky bottom-3 z-20 flex justify-center pt-4">
+                  <div className="pointer-events-auto inline-flex items-center gap-1 sm:gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/95 text-white shadow-lg border border-slate-700/80 backdrop-blur-xs">
                     <button
                       type="button"
-                      onClick={() => setZoomMenuOpen((v) => !v)}
-                      title="เลือกระดับการซูม"
-                      className="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-xs font-mono font-medium tabular-nums cursor-pointer"
+                      disabled={currentPage <= 1}
+                      onClick={() => void changePage(currentPage - 1)}
+                      title="หน้าก่อนหน้า"
+                      className="p-1 rounded hover:bg-slate-700 disabled:opacity-35 cursor-pointer"
                     >
-                      {zoomPercent}%
+                      <ChevronUp className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={currentPage >= numPages}
+                      onClick={() => void changePage(currentPage + 1)}
+                      title="หน้าถัดไป"
+                      className="p-1 rounded hover:bg-slate-700 disabled:opacity-35 cursor-pointer"
+                    >
+                      <ChevronDown className="w-4 h-4" />
                     </button>
 
-                    {zoomMenuOpen && (
-                      <div className="absolute bottom-full mb-2 left-1/2 -translate-x-1/2 w-32 bg-slate-800 border border-slate-700 rounded-lg shadow-xl py-1 text-xs z-30">
-                        {[0.5, 0.75, 1, 1.25, 1.5, 2, 2.5].map((z) => (
-                          <button
-                            key={z}
-                            type="button"
-                            onClick={() => applyZoomFactor(z)}
-                            className={`w-full text-left px-3 py-1.5 hover:bg-slate-700 font-mono cursor-pointer ${
-                              zoomMode === 'custom' && Math.abs(customZoom - z) < 0.02
-                                ? 'text-violet-300 font-semibold'
-                                : 'text-slate-200'
-                            }`}
-                          >
-                            {Math.round(z * 100)}%
-                          </button>
-                        ))}
-                      </div>
-                    )}
+                    <div className="flex items-center gap-1 text-xs font-mono tabular-nums px-1">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={pageInput}
+                        onChange={(e) => setPageInput(e.target.value)}
+                        onBlur={commitPageInput}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            commitPageInput();
+                            (e.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
+                        className="w-9 px-1.5 py-0.5 text-center bg-slate-700 text-white rounded border border-slate-600 focus:outline-none focus:border-violet-400"
+                      />
+                      <span className="text-slate-300">/ {numPages}</span>
+                    </div>
+
+                    <span className="h-4 w-px bg-slate-600 mx-0.5" />
+
+                    <button
+                      type="button"
+                      onClick={() => applyZoomFactor(effectiveZoom - 0.15)}
+                      title="ย่อ (-15%)"
+                      className="p-1 rounded hover:bg-slate-700 cursor-pointer"
+                    >
+                      <ZoomOut className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyZoomFactor(effectiveZoom + 0.15)}
+                      title="ขยาย (+15%)"
+                      className="p-1 rounded hover:bg-slate-700 cursor-pointer"
+                    >
+                      <ZoomIn className="w-4 h-4" />
+                    </button>
+
+                    <div ref={zoomMenuRef} className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setZoomMenuOpen((v) => !v)}
+                        title="เลือกระดับการซูม"
+                        className="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-xs font-mono font-medium tabular-nums cursor-pointer"
+                      >
+                        {zoomPercent}%
+                      </button>
+
+                      {zoomMenuOpen && (
+                        <div className="absolute bottom-full mb-2 left-1/2 -translate-x-1/2 w-32 bg-slate-800 border border-slate-700 rounded-lg shadow-xl py-1 text-xs z-30">
+                          {[0.5, 0.75, 1, 1.25, 1.5, 2, 2.5].map((z) => (
+                            <button
+                              key={z}
+                              type="button"
+                              onClick={() => applyZoomFactor(z)}
+                              className={`w-full text-left px-3 py-1.5 hover:bg-slate-700 font-mono cursor-pointer ${
+                                zoomMode === 'custom' && Math.abs(customZoom - z) < 0.02
+                                  ? 'text-violet-300 font-semibold'
+                                  : 'text-slate-200'
+                              }`}
+                            >
+                              {Math.round(z * 100)}%
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setZoomMode('fitWidth')}
+                      title="พอดีความกว้าง"
+                      className={`p-1 rounded transition-colors cursor-pointer ${
+                        zoomMode === 'fitWidth'
+                          ? 'bg-violet-600 text-white'
+                          : 'hover:bg-slate-700 text-slate-200'
+                      }`}
+                    >
+                      <MoveHorizontal className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setZoomMode('fitPage')}
+                      title="พอดีเต็มหน้า"
+                      className={`p-1 rounded transition-colors cursor-pointer ${
+                        zoomMode === 'fitPage'
+                          ? 'bg-violet-600 text-white'
+                          : 'hover:bg-slate-700 text-slate-200'
+                      }`}
+                    >
+                      <Maximize2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setZoomMode('fitWidth')}
-                    title="พอดีความกว้าง"
-                    className={`p-1 rounded transition-colors cursor-pointer ${
-                      zoomMode === 'fitWidth'
-                        ? 'bg-violet-600 text-white'
-                        : 'hover:bg-slate-700 text-slate-200'
-                    }`}
-                  >
-                    <MoveHorizontal className="w-4 h-4" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setZoomMode('fitPage')}
-                    title="พอดีเต็มหน้า"
-                    className={`p-1 rounded transition-colors cursor-pointer ${
-                      zoomMode === 'fitPage'
-                        ? 'bg-violet-600 text-white'
-                        : 'hover:bg-slate-700 text-slate-200'
-                    }`}
-                  >
-                    <Maximize2 className="w-3.5 h-3.5" />
-                  </button>
                 </div>
               </div>
             </div>
           </div>
 
           {/* Right: Editing Toolbox */}
-          <div className="w-full lg:w-[310px] xl:w-[320px] shrink-0 space-y-4">
+          <div className="w-full lg:w-[310px] xl:w-[320px] shrink-0">
+            <div className={`space-y-4 lg:sticky ${isInsideReader ? 'lg:top-4' : 'lg:top-20'}`}>
             {/* Add Text */}
             <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
@@ -2305,6 +3683,115 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
               )}
             </div>
 
+            {/* Selected detected PDF text inspector */}
+            {selectedDetectedBlock && (
+              <div className="bg-white border border-sky-200 rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-sky-800">
+                    ข้อความที่ตรวจพบในหน้า {currentPage}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {selectedDetectedBlock.status !== 'original' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          restoreDetectedBlock(currentPage, selectedDetectedBlock.id)
+                        }
+                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-900 cursor-pointer"
+                      >
+                        <Undo2 className="w-3.5 h-3.5" />
+                        <span>คืนค่าเดิม</span>
+                      </button>
+                    )}
+                    {selectedDetectedBlock.status !== 'deleted' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          deleteDetectedBlock(currentPage, selectedDetectedBlock.id)
+                        }
+                        className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-800 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>ลบข้อความ</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {selectedDetectedBlock.status === 'deleted' ? (
+                  <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                    ข้อความ &ldquo;{selectedDetectedBlock.origText}&rdquo; ถูกลบและปิดทับด้วยสีพื้นแล้ว
+                    กด &ldquo;คืนค่าเดิม&rdquo; เพื่อนำกลับมาได้ตลอดเวลา
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {selectedDetectedBlock.detectedFontRaw && (
+                      <div className="flex items-center justify-between gap-2 text-[11px] bg-sky-50/70 border border-sky-100 rounded-lg px-2.5 py-1.5">
+                        <div className="min-w-0">
+                          <span className="text-slate-500">ฟอนต์ต้นฉบับ: </span>
+                          <span className="font-mono font-semibold text-sky-900 break-all">
+                            {selectedDetectedBlock.detectedFontRaw}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFontUploadError(null);
+                            setShowFontModal(true);
+                          }}
+                          className="shrink-0 text-sky-700 hover:text-sky-900 font-medium underline cursor-pointer"
+                        >
+                          + เพิ่มฟอนต์นี้
+                        </button>
+                      </div>
+                    )}
+                    <textarea
+                      rows={2}
+                      value={selectedDetectedBlock.text}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        ensureSessionSnapshot(`sidebar-det-${selectedDetectedBlock.id}`);
+                        updateDetectedBlock(currentPage, selectedDetectedBlock.id, (b) => ({
+                          ...b,
+                          text: val,
+                          status: val !== b.origText ? 'edited' : b.status,
+                        }));
+                      }}
+                      onBlur={() => {
+                        typingSnapshotIdRef.current = null;
+                      }}
+                      className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                    <div className="flex items-center justify-between text-xs text-slate-600">
+                      <span>ขนาด: {selectedDetectedBlock.fontSize}px</span>
+                      <input
+                        type="range"
+                        min={6}
+                        max={64}
+                        step={0.5}
+                        value={selectedDetectedBlock.fontSize}
+                        onChange={(e) => {
+                          ensureSessionSnapshot(`slider-det-fs-${selectedDetectedBlock.id}`);
+                          updateDetectedBlock(currentPage, selectedDetectedBlock.id, (b) => ({
+                            ...b,
+                            fontSize: Number(e.target.value),
+                            status: 'edited',
+                          }));
+                        }}
+                        onPointerUp={() => {
+                          typingSnapshotIdRef.current = null;
+                        }}
+                        onBlur={() => {
+                          typingSnapshotIdRef.current = null;
+                        }}
+                        className="w-28 accent-sky-600"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Selected element editor */}
             {selectedItem && (
               <div className="bg-white border border-violet-200 rounded-xl p-4 space-y-3">
@@ -2315,8 +3802,10 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                   <button
                     type="button"
                     onClick={() => {
+                      pushUndoSnapshot();
                       setOverlays((prev) => prev.filter((o) => o.id !== selectedItem.id));
                       setSelectedId(null);
+                      setResult(null);
                     }}
                     className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-800 cursor-pointer"
                   >
@@ -2330,15 +3819,20 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                     <textarea
                       rows={2}
                       value={selectedItem.text}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        ensureSessionSnapshot(`sidebar-ov-${selectedItem.id}`);
                         setOverlays((prev) =>
                           prev.map((o) =>
                             o.id === selectedItem.id && o.kind === 'text'
                               ? { ...o, text: e.target.value }
                               : o,
                           ),
-                        )
-                      }
+                        );
+                        setResult(null);
+                      }}
+                      onBlur={() => {
+                        typingSnapshotIdRef.current = null;
+                      }}
                       className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-lg"
                     />
                     <div className="flex items-center justify-between text-xs">
@@ -2348,15 +3842,23 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                         min={10}
                         max={64}
                         value={selectedItem.fontSize}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          ensureSessionSnapshot(`slider-ov-fs-${selectedItem.id}`);
                           setOverlays((prev) =>
                             prev.map((o) =>
                               o.id === selectedItem.id && o.kind === 'text'
                                 ? { ...o, fontSize: Number(e.target.value) }
                                 : o,
                             ),
-                          )
-                        }
+                          );
+                          setResult(null);
+                        }}
+                        onPointerUp={() => {
+                          typingSnapshotIdRef.current = null;
+                        }}
+                        onBlur={() => {
+                          typingSnapshotIdRef.current = null;
+                        }}
                         className="w-28 accent-violet-600"
                       />
                     </div>
@@ -2372,15 +3874,23 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                       min={8}
                       max={85}
                       value={Math.round(selectedItem.wPct * 100)}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        ensureSessionSnapshot(`slider-img-w-${selectedItem.id}`);
                         setOverlays((prev) =>
                           prev.map((o) =>
                             o.id === selectedItem.id && o.kind === 'image'
                               ? { ...o, wPct: Number(e.target.value) / 100 }
                               : o,
                           ),
-                        )
-                      }
+                        );
+                        setResult(null);
+                      }}
+                      onPointerUp={() => {
+                        typingSnapshotIdRef.current = null;
+                      }}
+                      onBlur={() => {
+                        typingSnapshotIdRef.current = null;
+                      }}
                       className="w-full accent-violet-600"
                     />
                   </div>
@@ -2397,13 +3907,20 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                         max={180}
                         step={1}
                         value={selectedItem.rotation}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          ensureSessionSnapshot(`slider-rot-${selectedItem.id}`);
                           updateSelectedOverlay((o) =>
                             o.kind === 'shape' || o.kind === 'drawing'
                               ? { ...o, rotation: Number(e.target.value) }
                               : o,
-                          )
-                        }
+                          );
+                        }}
+                        onPointerUp={() => {
+                          typingSnapshotIdRef.current = null;
+                        }}
+                        onBlur={() => {
+                          typingSnapshotIdRef.current = null;
+                        }}
                         className="w-full accent-violet-600"
                       />
                     </div>
@@ -2419,7 +3936,16 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                         max={100}
                         step={5}
                         value={Math.round(selectedItem.opacity * 100)}
-                        onChange={(e) => setVectorOpacity(Number(e.target.value) / 100)}
+                        onChange={(e) => {
+                          ensureSessionSnapshot(`slider-op-${selectedItem.id}`);
+                          setVectorOpacity(Number(e.target.value) / 100, false);
+                        }}
+                        onPointerUp={() => {
+                          typingSnapshotIdRef.current = null;
+                        }}
+                        onBlur={() => {
+                          typingSnapshotIdRef.current = null;
+                        }}
                         className="w-full accent-violet-600"
                       />
                     </div>
@@ -2434,7 +3960,16 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                         min={selectedItem.kind === 'shape' && !activeIsLinear ? 0 : 1}
                         max={24}
                         value={selectedItem.strokeWidth}
-                        onChange={(e) => setVectorStrokeWidth(Number(e.target.value))}
+                        onChange={(e) => {
+                          ensureSessionSnapshot(`slider-sw-${selectedItem.id}`);
+                          setVectorStrokeWidth(Number(e.target.value), false);
+                        }}
+                        onPointerUp={() => {
+                          typingSnapshotIdRef.current = null;
+                        }}
+                        onBlur={() => {
+                          typingSnapshotIdRef.current = null;
+                        }}
                         className="w-full accent-violet-600"
                       />
                     </div>
@@ -2446,13 +3981,14 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
             {/* Save Button */}
             <button
               type="button"
-              disabled={isProcessing || overlays.length === 0}
+              disabled={isProcessing || totalEditCount === 0}
               onClick={handleSavePdf}
               className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-violet-600 hover:bg-violet-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg shadow-xs cursor-pointer"
             >
               <Save className="w-4 h-4" />
-              <span>บันทึกไฟล์ PDF ({overlays.length} รายการ)</span>
+              <span>บันทึกไฟล์ PDF ({totalEditCount} รายการ)</span>
             </button>
+            </div>
           </div>
         </div>
       )}
@@ -2748,6 +4284,123 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                 </div>
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Custom Font Manager Modal */}
+      {showFontModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-5 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  เพิ่มฟอนต์เพิ่มเติม (ให้ตรงกับต้นฉบับ PDF)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  รองรับไฟล์ฟอนต์ .ttf, .otf, .woff และ .woff2 (สูงสุด 4 MB ต่อไฟล์)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowFontModal(false)}
+                className="text-xs font-medium text-slate-500 hover:text-slate-900 px-2 py-1 rounded cursor-pointer"
+              >
+                ปิด
+              </button>
+            </div>
+
+            <label className="flex flex-col items-center justify-center gap-2 p-5 border-2 border-dashed border-slate-300 hover:border-sky-400 rounded-xl bg-slate-50 hover:bg-sky-50/40 transition-colors cursor-pointer">
+              {isFontUploading ? (
+                <Loader2 className="w-6 h-6 text-sky-600 animate-spin" />
+              ) : (
+                <Upload className="w-6 h-6 text-sky-600" />
+              )}
+              <span className="text-sm font-medium text-slate-800">
+                เลือกไฟล์ฟอนต์จากเครื่อง (.ttf / .otf)
+              </span>
+              <span className="text-xs text-slate-500 text-center">
+                เช่น THSarabunPSK.ttf, THSarabunNew.ttf หรือฟอนต์ในโฟลเดอร์ C:\Windows\Fonts
+              </span>
+              <input
+                type="file"
+                multiple
+                accept=".ttf,.otf,.woff,.woff2"
+                className="hidden"
+                onChange={(e) => {
+                  void handleUploadCustomFonts(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+
+            {fontUploadError && (
+              <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                {fontUploadError}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
+                <span>ฟอนต์ที่คุณเพิ่มไว้ ({customFonts.length})</span>
+              </div>
+
+              {customFonts.length === 0 ? (
+                <div className="py-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl bg-slate-50/60">
+                  ยังไม่มีฟอนต์ที่อัปโหลดเพิ่มเติม ฟอนต์ที่เพิ่มจะถูกบันทึกไว้ใช้งานในรอบถัดไปอัตโนมัติ
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  {customFonts.map((cf) => (
+                    <div
+                      key={cf.id}
+                      className="flex items-center justify-between gap-3 p-2.5 rounded-xl border border-slate-200 bg-slate-50/60"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-semibold text-slate-800 truncate">
+                          {cf.label}
+                        </p>
+                        <p
+                          style={{ fontFamily: `"${cf.cssFamily}", "Sarabun", sans-serif` }}
+                          className="text-sm text-slate-700 truncate mt-0.5"
+                        >
+                          ตัวอย่างภาษาไทย 123456 ABC abc
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            applyTextStylePatch({ fontFamily: cf.key });
+                            setShowFontModal(false);
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium cursor-pointer"
+                        >
+                          เลือกใช้
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteCustomFont(cf.id)}
+                          title="ลบฟอนต์นี้"
+                          className="p-1.5 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl bg-amber-50/80 border border-amber-200 px-3 py-2.5 text-[11px] text-amber-900 space-y-1">
+              <p className="font-semibold">วิธีทำให้ฟอนต์ตรงกับต้นฉบับ 100%:</p>
+              <p>
+                1. คลิกที่ข้อความในเอกสารเพื่อดูชื่อฟอนต์ต้นฉบับที่ระบบตรวจพบ
+                <br />
+                2. เปิดโฟลเดอร์ฟอนต์ในเครื่อง (เช่น Windows: C:\Windows\Fonts) หรือดาวน์โหลดไฟล์ .ttf ของฟอนต์นั้นแล้วอัปโหลดที่นี่ ระบบจะจับคู่ให้อัตโนมัติทั้งตอนพิมพ์และตอนบันทึก PDF
+              </p>
+            </div>
           </div>
         </div>
       )}

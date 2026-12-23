@@ -1,5 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import { PDFDocument, PDFPage } from 'pdf-lib';
+import { requestPdfPassword } from './pdfPasswordBridge';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   'pdfjs-dist/build/pdf.worker.min.mjs',
@@ -7,6 +8,13 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 ).toString();
 
 export type PdfJsDoc = pdfjsLib.PDFDocumentProxy;
+
+export class PdfPasswordCancelledError extends Error {
+  constructor(message = 'ยกเลิกการใส่รหัสผ่านไฟล์ PDF') {
+    super(message);
+    this.name = 'PdfPasswordCancelledError';
+  }
+}
 
 export async function readFileAsBytes(file: File): Promise<Uint8Array> {
   const buffer = await file.arrayBuffer();
@@ -16,11 +24,16 @@ export async function readFileAsBytes(file: File): Promise<Uint8Array> {
 /**
  * Always slices the Uint8Array before passing to pdf.js because pdf.js
  * transfers/detaches the underlying ArrayBuffer to its Web Worker.
+ * Supports password-protected PDFs via an interactive password prompt.
  */
-export async function loadPdfJsDocument(bytes: Uint8Array): Promise<PdfJsDoc> {
+export async function loadPdfJsDocument(
+  bytes: Uint8Array,
+  options?: { fileName?: string; password?: string },
+): Promise<PdfJsDoc> {
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const loadingTask = pdfjsLib.getDocument({
     data: bytes.slice(),
+    password: options?.password,
     cMapUrl: `${origin}/pdfjs/cmaps/`,
     cMapPacked: true,
     standardFontDataUrl: `${origin}/pdfjs/standard_fonts/`,
@@ -29,7 +42,35 @@ export async function loadPdfJsDocument(bytes: Uint8Array): Promise<PdfJsDoc> {
     useSystemFonts: true,
     disableWorkerRendering: true,
   });
-  return await loadingTask.promise;
+
+  let cancelledByUser = false;
+
+  loadingTask.onPassword = (
+    updatePassword: (password: string) => void,
+    reason: number,
+  ) => {
+    const isIncorrectRetry = reason === pdfjsLib.PasswordResponses.INCORRECT_PASSWORD;
+    void requestPdfPassword({
+      fileName: options?.fileName,
+      isIncorrectRetry,
+    }).then((entered) => {
+      if (entered === null) {
+        cancelledByUser = true;
+        void loadingTask.destroy();
+        return;
+      }
+      updatePassword(entered);
+    });
+  };
+
+  try {
+    return await loadingTask.promise;
+  } catch (err) {
+    if (cancelledByUser) {
+      throw new PdfPasswordCancelledError();
+    }
+    throw err;
+  }
 }
 
 export async function closePdfJsDocument(doc: PdfJsDoc | null | undefined): Promise<void> {

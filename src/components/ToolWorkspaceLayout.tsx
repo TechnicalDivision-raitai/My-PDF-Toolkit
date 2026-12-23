@@ -10,7 +10,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { CATEGORIES, CategoryId, TOOLS, ToolDefinition, ToolId } from '../types/tools';
-import { useToolNavigation } from '../contexts/ToolNavigationContext';
+import { UpdatedSourceDocument, useToolNavigation } from '../contexts/ToolNavigationContext';
 import { formatFileSize, triggerDownload } from '../utils/pdfCore';
 import { ToolIcon } from './ToolIcon';
 
@@ -19,6 +19,7 @@ export interface ProcessedResult {
   filename: string;
   mimeType: string;
   summary?: string;
+  updatedSource?: UpdatedSourceDocument;
 }
 
 interface ToolWorkspaceLayoutProps {
@@ -50,8 +51,10 @@ export function ToolWorkspaceLayout({
 }: ToolWorkspaceLayoutProps) {
   const cat = CATEGORIES[tool.category];
   const nav = useToolNavigation();
+  const isInsideReader = Boolean(nav?.isInsideReader);
   const [forwardOpen, setForwardOpen] = useState(false);
   const forwardRef = useRef<HTMLDivElement>(null);
+  const handledReaderResultRef = useRef<ProcessedResult | null>(null);
 
   const resultSize =
     result?.data instanceof Blob ? result.data.size : result?.data?.byteLength ?? 0;
@@ -68,6 +71,19 @@ export function ToolWorkspaceLayout({
   useEffect(() => {
     setForwardOpen(false);
   }, [result]);
+
+  useEffect(() => {
+    if (
+      isInsideReader &&
+      nav?.onReaderResult &&
+      result &&
+      !isProcessing &&
+      handledReaderResultRef.current !== result
+    ) {
+      handledReaderResultRef.current = result;
+      nav.onReaderResult(result);
+    }
+  }, [isInsideReader, nav, result, isProcessing]);
 
   useEffect(() => {
     if (!forwardOpen) return;
@@ -105,11 +121,17 @@ export function ToolWorkspaceLayout({
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
-            onClick={onBack}
+            onClick={() => {
+              if (isInsideReader && nav?.onBackToReader) {
+                nav.onBackToReader();
+              } else {
+                onBack();
+              }
+            }}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs sm:text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" />
-            <span>หน้าหลัก</span>
+            <span>{isInsideReader ? 'กลับหน้าเปิดอ่าน PDF' : 'หน้าหลัก'}</span>
           </button>
 
           <ToolIcon id={tool.id} name={tool.iconName} className="w-9 h-9 shrink-0 hidden sm:block" />

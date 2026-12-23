@@ -658,7 +658,21 @@ export function OrganizePagesTool({ tool, onBack, initialFile }: Props) {
     setProgressLabel('กำลังแยกหน้าที่เลือก...');
 
     try {
+      const remaining = items.filter((it) => !selectedIds.has(it.id));
+      if (deleteAfterExtract && remaining.length === 0) {
+        setError('ไม่สามารถลบหน้าทั้งหมดออกจากเอกสารเดิมได้ (ต้องเหลืออย่างน้อย 1 หน้า)');
+        return;
+      }
+
       const srcCache: Record<string, PDFDocument> = {};
+      const updatedSource =
+        deleteAfterExtract && remaining.length > 0
+          ? {
+              bytes: await buildPdfBytesFromItems(remaining, srcCache),
+              summary: `ลบออก ${selectedList.length} หน้า (เหลือ ${remaining.length} หน้า)`,
+            }
+          : undefined;
+
       if (extractAsSeparate && selectedList.length > 1) {
         const zip = new JSZip();
         for (let i = 0; i < selectedList.length; i++) {
@@ -674,6 +688,7 @@ export function OrganizePagesTool({ tool, onBack, initialFile }: Props) {
           filename: `${baseName}_extracted.zip`,
           mimeType: 'application/zip',
           summary: `แยก ${selectedList.length} หน้าเป็นไฟล์เดี่ยว (.ZIP)`,
+          updatedSource,
         });
       } else {
         const outBytes = await buildPdfBytesFromItems(selectedList, srcCache);
@@ -683,11 +698,11 @@ export function OrganizePagesTool({ tool, onBack, initialFile }: Props) {
           filename: `${baseName}_extracted.pdf`,
           mimeType: 'application/pdf',
           summary: `แยกหน้าที่เลือก ${selectedList.length} หน้า`,
+          updatedSource,
         });
       }
 
       if (deleteAfterExtract) {
-        const remaining = items.filter((it) => !selectedIds.has(it.id));
         setItems(remaining);
         setSelectedIds(new Set());
       }
@@ -1124,7 +1139,7 @@ export function OrganizePagesTool({ tool, onBack, initialFile }: Props) {
                       onChange={(e) => setDeleteAfterExtract(e.target.checked)}
                       className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                     />
-                    <span>ลบหน้าที่แยกออกจากเอกสารนี้</span>
+                    <span>ลบหน้าที่แยกออกจากเอกสารเดิม</span>
                   </label>
                   <label className="inline-flex items-center gap-2 cursor-pointer">
                     <input
