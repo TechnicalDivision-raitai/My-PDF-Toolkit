@@ -17,6 +17,7 @@ import {
   Highlighter,
   ImagePlus,
   Italic,
+  KeyRound,
   Loader2,
   Maximize2,
   Minus,
@@ -85,9 +86,15 @@ import {
   renderRichTextToPng,
 } from '../../../utils/pdfTextDetect';
 import { FileDropzone } from '../../FileDropzone';
+import { GeminiApiKeyModal } from '../../GeminiApiKeyModal';
 import { ProcessedResult, ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
 import { useInitialFile } from '../../../hooks/useInitialFile';
 import { useToolNavigation } from '../../../contexts/ToolNavigationContext';
+import {
+  GeminiOcrError,
+  getSavedGeminiApiKey,
+  hasGeminiApiKey,
+} from '../../../utils/geminiKeyStorage';
 
 type OverlayItem =
   | {
@@ -237,6 +244,10 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [isDetectingText, setIsDetectingText] = useState(false);
   const [isOcrScanning, setIsOcrScanning] = useState(false);
+  const [showApiKeyModal, setShowApiKeyModal] = useState(false);
+  const [apiKeyModalReason, setApiKeyModalReason] = useState<string | null>(null);
+  const [hasSavedApiKey, setHasSavedApiKey] = useState(() => hasGeminiApiKey());
+  const pendingOcrAfterKeyRef = useRef(false);
   const [textPopover, setTextPopover] = useState<'color' | 'bg' | 'opacity' | null>(null);
   const textBarRef = useRef<HTMLDivElement>(null);
 
@@ -632,8 +643,16 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
     }
   };
 
-  const runAiOcrOnCurrentPage = async () => {
+  const runAiOcrOnCurrentPage = async (apiKeyOverride?: string) => {
     if (!pagePreviewUrl) return;
+    const activeKey = (apiKeyOverride ?? getSavedGeminiApiKey()).trim();
+    if (!activeKey) {
+      pendingOcrAfterKeyRef.current = true;
+      setApiKeyModalReason(null);
+      setShowApiKeyModal(true);
+      return;
+    }
+
     setError(null);
     setIsOcrScanning(true);
     try {
@@ -642,6 +661,7 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
         pageNumber: currentPage,
         pagePtWidth: pagePtSize.width,
         pagePtHeight: pagePtSize.height,
+        apiKey: activeKey,
       });
       if (blocks.length === 0) {
         setError('ไม่พบข้อความที่อ่านได้บนหน้านี้ กรุณาลองใหม่หรือใช้เครื่องมือเพิ่มข้อความโดยตรง');
@@ -657,7 +677,13 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
       });
       setEditorMode('edit-text');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'ไม่สามารถสแกนข้อความจากหน้าเอกสารได้');
+      if (err instanceof GeminiOcrError && err.isKeyError) {
+        pendingOcrAfterKeyRef.current = true;
+        setApiKeyModalReason(err.message);
+        setShowApiKeyModal(true);
+      } else {
+        setError(err instanceof Error ? err.message : 'ไม่สามารถสแกนข้อความจากหน้าเอกสารได้');
+      }
     } finally {
       setIsOcrScanning(false);
     }
@@ -2361,20 +2387,44 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
                       <span>กำลังตรวจจับข้อความ...</span>
                     </span>
                   ) : pageDetectedBlocks.length === 0 ? (
-                    <button
-                      type="button"
-                      disabled={isOcrScanning}
-                      onClick={() => void runAiOcrOnCurrentPage()}
-                      title="สำหรับไฟล์ PDF แบบสแกน/รูปภาพ ใช้ Gemini AI ตรวจจับตำแหน่งข้อความ"
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-medium cursor-pointer disabled:opacity-50"
-                    >
-                      {isOcrScanning ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Sparkles className="w-3.5 h-3.5" />
-                      )}
-                      <span>สแกนหาข้อความ (AI OCR)</span>
-                    </button>
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={isOcrScanning}
+                        onClick={() => void runAiOcrOnCurrentPage()}
+                        title="สำหรับไฟล์ PDF แบบสแกน/รูปภาพ ใช้ Gemini AI ตรวจจับตำแหน่งข้อความ (ใช้ API Key ของคุณเอง)"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        {isOcrScanning ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span>สแกนหาข้อความ (AI OCR)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          pendingOcrAfterKeyRef.current = false;
+                          setApiKeyModalReason(null);
+                          setShowApiKeyModal(true);
+                        }}
+                        title={
+                          hasSavedApiKey
+                            ? 'จัดการหรือลบ Gemini API Key ที่บันทึกไว้'
+                            : 'ตั้งค่า Gemini API Key สำหรับ AI OCR'
+                        }
+                        className="relative inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white hover:bg-slate-50 border border-slate-200 text-slate-600 hover:text-slate-900 font-medium cursor-pointer"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline text-[11px]">API Key</span>
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            hasSavedApiKey ? 'bg-emerald-500' : 'bg-slate-300'
+                          }`}
+                        />
+                      </button>
+                    </div>
                   ) : (
                     <span className="hidden xl:inline-flex items-center gap-1 text-[11px] text-slate-500 px-2 py-0.5 bg-slate-100 rounded-md">
                       <ScanText className="w-3 h-3 text-sky-600" />
@@ -4396,6 +4446,28 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
           </div>
         </div>
       )}
+
+      <GeminiApiKeyModal
+        isOpen={showApiKeyModal}
+        reasonMessage={apiKeyModalReason}
+        onClose={() => {
+          pendingOcrAfterKeyRef.current = false;
+          setShowApiKeyModal(false);
+          setApiKeyModalReason(null);
+        }}
+        onSaved={(savedKey) => {
+          setHasSavedApiKey(true);
+          setApiKeyModalReason(null);
+          if (pendingOcrAfterKeyRef.current) {
+            pendingOcrAfterKeyRef.current = false;
+            void runAiOcrOnCurrentPage(savedKey);
+          }
+        }}
+        onCleared={() => {
+          setHasSavedApiKey(false);
+          pendingOcrAfterKeyRef.current = false;
+        }}
+      />
     </ToolWorkspaceLayout>
   );
 }

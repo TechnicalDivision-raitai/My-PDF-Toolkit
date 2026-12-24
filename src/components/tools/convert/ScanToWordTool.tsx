@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   FileText,
+  KeyRound,
   RefreshCw,
   Sparkles,
 } from 'lucide-react';
@@ -13,6 +14,8 @@ import { useInitialFile } from '../../../hooks/useInitialFile';
 import {
   extractThaiTextFromPngDataUrl,
   GeminiOcrError,
+  getSavedGeminiApiKey,
+  maskGeminiApiKey,
 } from '../../../utils/geminiKeyStorage';
 import {
   closePdfJsDocument,
@@ -25,6 +28,7 @@ import {
   triggerDownload,
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
+import { GeminiApiKeyModal } from '../../GeminiApiKeyModal';
 import { ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
 
 interface Props {
@@ -46,6 +50,10 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
   const [progress, setProgress] = useState(0);
   const [progressLabel, setProgressLabel] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [savedApiKey, setSavedApiKey] = useState(() => getSavedGeminiApiKey());
+  const [showApiKeyModal, setShowApiKeyModal] = useState(false);
+  const [apiKeyModalReason, setApiKeyModalReason] = useState<string | null>(null);
+  const pendingOcrAfterKeyRef = useRef(false);
 
   const pdfJsRef = useRef<PdfJsDoc | null>(null);
   const cancelRunRef = useRef(false);
@@ -57,7 +65,16 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
     };
   }, []);
 
-  const runOcrExtraction = async (doc: PdfJsDoc) => {
+  const runOcrExtraction = async (doc: PdfJsDoc, apiKeyOverride?: string) => {
+    const activeKey = (apiKeyOverride ?? getSavedGeminiApiKey()).trim();
+    if (!activeKey) {
+      pendingOcrAfterKeyRef.current = true;
+      setApiKeyModalReason(null);
+      setShowApiKeyModal(true);
+      setIsProcessing(false);
+      return;
+    }
+
     cancelRunRef.current = false;
     setError(null);
     setExtractedText('');
@@ -79,7 +96,7 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
         setProgress(Math.round(((p - 0.6) / doc.numPages) * 100));
         setProgressLabel(`กำลังถอดข้อความภาษาไทยด้วย AI หน้า ${p} / ${doc.numPages}...`);
 
-        const pageText = await extractThaiTextFromPngDataUrl(dataUrl);
+        const pageText = await extractThaiTextFromPngDataUrl(dataUrl, activeKey);
         if (cancelRunRef.current) return;
 
         pageTexts.push(pageText);
@@ -88,7 +105,11 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
         setProgress(Math.round((p / doc.numPages) * 100));
       }
     } catch (err) {
-      if (err instanceof GeminiOcrError) {
+      if (err instanceof GeminiOcrError && err.isKeyError) {
+        pendingOcrAfterKeyRef.current = true;
+        setApiKeyModalReason(err.message);
+        setShowApiKeyModal(true);
+      } else if (err instanceof GeminiOcrError) {
         setError(err.message);
       } else {
         setError(err instanceof Error ? err.message : 'ไม่สามารถถอดข้อความจาก PDF ได้');
@@ -228,12 +249,58 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
       onReset={file ? handleReset : undefined}
     >
       <div className="space-y-4">
+        {/* Compact BYOK Gemini API Key Status Bar */}
+        <div
+          className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+            savedApiKey
+              ? 'bg-emerald-50/70 border-emerald-200'
+              : 'bg-amber-50/80 border-amber-200'
+          }`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              className={`p-2 rounded-lg shrink-0 ${
+                savedApiKey
+                  ? 'bg-emerald-100 text-emerald-700'
+                  : 'bg-amber-100 text-amber-700'
+              }`}
+            >
+              <KeyRound className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-semibold text-slate-900">
+                {savedApiKey ? 'เชื่อมต่อ Gemini API Key ของคุณแล้ว' : 'ต้องตั้งค่า Gemini API Key ก่อนใช้งาน AI OCR'}
+              </p>
+              <p className="text-[11px] sm:text-xs text-slate-600 truncate">
+                {savedApiKey
+                  ? `คีย์ที่บันทึกไว้: ${maskGeminiApiKey(savedApiKey)} · ใช้โควตาของคุณเองโดยตรงบนเบราว์เซอร์นี้`
+                  : 'กรอกคีย์ของคุณเองเพื่อใช้งานได้ทุกเบราว์เซอร์/PWA (บันทึกเฉพาะในเครื่องนี้)'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              pendingOcrAfterKeyRef.current = false;
+              setApiKeyModalReason(null);
+              setShowApiKeyModal(true);
+            }}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+              savedApiKey
+                ? 'bg-white hover:bg-slate-50 border-emerald-300 text-emerald-800'
+                : 'bg-amber-600 hover:bg-amber-700 border-amber-600 text-white'
+            }`}
+          >
+            {savedApiKey ? 'เปลี่ยน / ลบคีย์' : 'ตั้งค่า API Key'}
+          </button>
+        </div>
+
         {!file ? (
           <FileDropzone
             accept=".pdf,application/pdf"
             category={tool.category}
             title="วางไฟล์ PDF สแกน เพื่อถอดข้อความภาษาไทยเป็น Word (.docx)"
-            subtitle="แปลง PDF แต่ละหน้าเป็นภาพความละเอียดสูงแล้วถอดข้อความด้วย Gemini AI"
+            subtitle="แปลง PDF แต่ละหน้าเป็นภาพความละเอียดสูงแล้วถอดข้อความด้วย Gemini AI ของคุณ"
             onFilesSelected={handleFile}
           />
         ) : (
@@ -359,6 +426,28 @@ export function ScanToWordTool({ tool, onBack, initialFile }: Props) {
           </div>
         )}
       </div>
+
+      <GeminiApiKeyModal
+        isOpen={showApiKeyModal}
+        reasonMessage={apiKeyModalReason}
+        onClose={() => {
+          pendingOcrAfterKeyRef.current = false;
+          setShowApiKeyModal(false);
+          setApiKeyModalReason(null);
+        }}
+        onSaved={(newKey) => {
+          setSavedApiKey(newKey);
+          setApiKeyModalReason(null);
+          if (pendingOcrAfterKeyRef.current && pdfJsRef.current) {
+            pendingOcrAfterKeyRef.current = false;
+            void runOcrExtraction(pdfJsRef.current, newKey);
+          }
+        }}
+        onCleared={() => {
+          setSavedApiKey('');
+          pendingOcrAfterKeyRef.current = false;
+        }}
+      />
     </ToolWorkspaceLayout>
   );
 }

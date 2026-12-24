@@ -1,6 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import { PdfJsDoc, loadHtmlImage } from './pdfCore';
-import { GeminiOcrError } from './geminiKeyStorage';
+import { detectOcrBlocksRawText, GeminiOcrError } from './geminiKeyStorage';
 
 export type BuiltInFontKey =
   | 'th-sarabun'
@@ -940,47 +940,19 @@ function parseOcrItemsFromText(rawText: string): RawOcrItem[] {
 }
 
 /**
- * AI OCR bounding-box detection for scanned/image-only PDF pages via server-side Gemini API.
+ * AI OCR bounding-box detection for scanned/image-only PDF pages via direct browser-side Gemini API (BYOK).
  */
 export async function detectScannedTextBlocksWithGemini(options: {
   pagePreviewDataUrl: string;
   pageNumber: number;
   pagePtWidth: number;
   pagePtHeight: number;
+  apiKey?: string;
 }): Promise<DetectedTextBlock[]> {
-  const { pagePreviewDataUrl, pageNumber, pagePtHeight } = options;
+  const { pagePreviewDataUrl, pageNumber, pagePtHeight, apiKey } = options;
   const { mimeType, base64Data } = await prepareOcrImagePayload(pagePreviewDataUrl);
 
-  let response: Response;
-  try {
-    response = await fetch('/api/gemini/ocr-blocks', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mimeType, base64Data }),
-    });
-  } catch {
-    throw new GeminiOcrError(
-      'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ AI OCR ได้ กรุณาตรวจสอบการเชื่อมต่ออินเทอร์เน็ตแล้วลองใหม่อีกครั้ง',
-      false,
-    );
-  }
-
-  let data: { rawText?: string; error?: string } = {};
-  try {
-    data = (await response.json()) as { rawText?: string; error?: string };
-  } catch {
-    // ignore malformed json body
-  }
-
-  if (!response.ok) {
-    const isConfigErr = response.status === 401 || response.status === 403 || response.status === 503;
-    throw new GeminiOcrError(
-      data.error || `เกิดข้อผิดพลาดในการสแกนข้อความจากเซิร์ฟเวอร์ (${response.status})`,
-      isConfigErr,
-    );
-  }
-
-  const textOut = typeof data.rawText === 'string' ? data.rawText : '';
+  const textOut = await detectOcrBlocksRawText(mimeType, base64Data, apiKey);
   if (!textOut.trim()) {
     throw new GeminiOcrError(
       'AI OCR ไม่ส่งผลลัพธ์ข้อความกลับมา กรุณาลองกดสแกนใหม่อีกครั้ง',
