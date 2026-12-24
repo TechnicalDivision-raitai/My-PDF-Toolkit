@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, Terminal } from 'lucide-react';
 import { CategoryId, TOOLS, ToolId } from './types/tools';
 import { ToolNavigationContext } from './contexts/ToolNavigationContext';
 import { PdfPasswordModal } from './components/PdfPasswordModal';
@@ -9,6 +9,7 @@ import { OfflineBanner } from './components/OfflineBanner';
 import { PdfReaderTool } from './components/tools/organize/PdfReaderTool';
 import { ToolRunner } from './components/ToolRunner';
 import { OpenedFileEntry, WritableFileHandle } from './utils/pdfCore';
+import { ChromeIconGuideModal } from './components/ChromeIconGuideModal';
 
 interface LaunchParams {
   files?: ReadonlyArray<WritableFileHandle>;
@@ -35,6 +36,7 @@ export default function App() {
     fileNames: string[];
   }>({ hasUnsaved: false, fileNames: [] });
   const [pendingNavAction, setPendingNavAction] = useState<(() => void) | null>(null);
+  const [showChromeIconGuide, setShowChromeIconGuide] = useState(false);
 
   const handleUnsavedReaderChange = useCallback((hasUnsaved: boolean, fileNames: string[]) => {
     setUnsavedReaderInfo({ hasUnsaved, fileNames });
@@ -178,16 +180,31 @@ export default function App() {
         {/* Minimal Footer (hidden in full-height PDF Reader mode) */}
         {activeToolId !== 'pdf-reader' && (
           <footer className="border-t border-slate-200 bg-white">
-            <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs sm:text-sm text-slate-500">
+            <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-5 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs sm:text-sm text-slate-500">
               <p>
                 My PDF Toolkit · ประมวลผลเอกสาร PDF บนเบราว์เซอร์ของคุณ 100% (Offline Client-Side)
               </p>
-              <p>ไฟล์เอกสารทั้งหมดไม่ถูกอัปโหลดไปยังเซิร์ฟเวอร์ภายนอก</p>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <span>ไฟล์เอกสารทั้งหมดไม่ถูกอัปโหลดไปยังเซิร์ฟเวอร์ภายนอก</span>
+                <button
+                  type="button"
+                  onClick={() => setShowChromeIconGuide(true)}
+                  title="คำสั่ง PowerShell แก้ไอคอนไฟล์ PDF สำหรับผู้ใช้งาน Google Chrome"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/80 border border-slate-200 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Terminal className="w-3 h-3" />
+                  <span>แก้ไอคอน PDF (Chrome)</span>
+                </button>
+              </div>
             </div>
           </footer>
         )}
         <OfflineBanner />
         <PdfPasswordModal />
+        <ChromeIconGuideModal
+          isOpen={showChromeIconGuide}
+          onClose={() => setShowChromeIconGuide(false)}
+        />
 
         {pendingNavAction && (
           <div
