@@ -478,7 +478,7 @@ export function PdfReaderTool({
     return () => {
       el.removeEventListener('wheel', handleWheel);
     };
-  }, [activeTab?.id, activeTab?.viewMode, activeTab?.numPages]);
+  }, [activeTab?.id, activeTab?.viewMode, activeTab?.numPages, organizeMode]);
 
   const handleJumpPage = (page: number) => {
     if (!activeTab) return;
@@ -621,8 +621,8 @@ export function PdfReaderTool({
             currentPage: 1,
             thumbs: loadedThumbs,
             pageSizes: sizes,
-            viewMode: 'single',
-            singleFitMode: 'custom',
+            viewMode: 'scroll',
+            singleFitMode: 'fit-page',
             singleCustomZoom: 1.5,
             scrollFitMode: 'custom',
             scrollCustomZoom: 1.5,
@@ -1127,34 +1127,45 @@ export function PdfReaderTool({
     }
   };
 
+  const scrollToAlignedPage = (pageNum: number) => {
+    window.setTimeout(() => {
+      programmaticScrollUntilRef.current = performance.now() + 500;
+      scrollWrapperRefs.current[pageNum]?.scrollIntoView({
+        behavior: 'auto',
+        block: 'start',
+      });
+    }, 40);
+  };
+
   const applyCustomZoom = (nextZoom: number) => {
     if (!activeTab) return;
     const clamped = Math.max(0.25, Math.min(3.0, Number(nextZoom.toFixed(2))));
-    updateActiveTab((t) =>
-      t.viewMode === 'single'
-        ? { ...t, singleFitMode: 'custom', singleCustomZoom: clamped }
-        : { ...t, scrollFitMode: 'custom', scrollCustomZoom: clamped },
-    );
+    const wasSingle = activeTab.viewMode === 'single';
+    const pageToAlign = activeTab.currentPage;
+    updateActiveTab((t) => ({
+      ...t,
+      viewMode: 'scroll',
+      scrollFitMode: 'custom',
+      scrollCustomZoom: clamped,
+    }));
+    if (wasSingle) {
+      scrollToAlignedPage(pageToAlign);
+    }
   };
 
   const handleSelectMode = (mode: ViewMode) => {
     if (!activeTab || mode === activeTab.viewMode) return;
     const pageToAlign = activeTab.currentPage;
-    updateActiveTab((t) => ({
-      ...t,
-      viewMode: mode,
-    }));
+    updateActiveTab((t) =>
+      mode === 'single'
+        ? { ...t, viewMode: 'single', singleFitMode: 'fit-page' }
+        : { ...t, viewMode: 'scroll' },
+    );
 
     if (mode === 'single') {
       if (viewportRef.current) viewportRef.current.scrollTop = 0;
     } else {
-      window.setTimeout(() => {
-        programmaticScrollUntilRef.current = performance.now() + 500;
-        scrollWrapperRefs.current[pageToAlign]?.scrollIntoView({
-          behavior: 'auto',
-          block: 'start',
-        });
-      }, 40);
+      scrollToAlignedPage(pageToAlign);
     }
   };
 
@@ -1165,11 +1176,25 @@ export function PdfReaderTool({
       applyCustomZoom(option);
       return;
     }
-    updateActiveTab((t) =>
-      t.viewMode === 'single'
-        ? { ...t, singleFitMode: option }
-        : { ...t, scrollFitMode: option },
-    );
+    if (option === 'fit-page') {
+      updateActiveTab((t) => ({
+        ...t,
+        viewMode: 'single',
+        singleFitMode: 'fit-page',
+      }));
+      if (viewportRef.current) viewportRef.current.scrollTop = 0;
+      return;
+    }
+    const wasSingle = activeTab.viewMode === 'single';
+    const pageToAlign = activeTab.currentPage;
+    updateActiveTab((t) => ({
+      ...t,
+      viewMode: 'scroll',
+      scrollFitMode: option,
+    }));
+    if (wasSingle) {
+      scrollToAlignedPage(pageToAlign);
+    }
   };
 
   const handlePrint = () => {
