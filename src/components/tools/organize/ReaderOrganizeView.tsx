@@ -1269,7 +1269,7 @@ export const ReaderOrganizeView = forwardRef<ReaderOrganizeViewHandle, ReaderOrg
 
           {/* Sub-bar: Extract Options */}
           {activePanel === 'extract' && (
-            <div className="px-4 py-2 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm">
+            <div className="px-4 py-2 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-xs sm:text-sm">
               <div className="flex flex-wrap items-center gap-4 text-slate-700">
                 <label className="inline-flex items-center gap-2 cursor-pointer">
                   <input
@@ -1312,7 +1312,7 @@ export const ReaderOrganizeView = forwardRef<ReaderOrganizeViewHandle, ReaderOrg
 
           {/* Sub-bar: Split Options */}
           {activePanel === 'split' && (
-            <div className="px-4 py-2 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm">
+            <div className="px-4 py-2 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-xs sm:text-sm">
               <div className="flex flex-wrap items-center gap-4 text-slate-700">
                 <label className="inline-flex items-center gap-2 cursor-pointer">
                   <input
