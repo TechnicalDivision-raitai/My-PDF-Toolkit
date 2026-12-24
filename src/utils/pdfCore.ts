@@ -368,12 +368,7 @@ interface FilePickerWindow {
     suggestedName?: string;
     excludeAcceptAllOption?: boolean;
     types?: SavePickerFileType[];
-  }) => Promise<{
-    createWritable: () => Promise<{
-      write: (data: Blob) => Promise<void>;
-      close: () => Promise<void>;
-    }>;
-  }>;
+  }) => Promise<WritableFileHandle>;
 }
 
 function isCrossOriginIframe(): boolean {
@@ -503,13 +498,13 @@ function getSaveFileTypes(filename: string, mimeType: string): SavePickerFileTyp
  * Prompts the user to choose a save location & filename using the native Save As dialog
  * (File System Access API) when available, falling back to browser download when restricted
  * (e.g. inside a cross-origin preview iframe or unsupported browser).
- * Returns `true` if saved/downloaded, or `false` if the user cancelled the Save As dialog.
+ * Returns `{ saved: true, savedName, handle? }` when saved/downloaded, or `{ saved: false }` if cancelled.
  */
-export async function triggerDownload(
+export async function triggerSaveAs(
   data: Uint8Array | Blob,
   filename: string,
   mimeType = 'application/pdf',
-): Promise<boolean> {
+): Promise<{ saved: boolean; savedName?: string; handle?: WritableFileHandle }> {
   const blob = data instanceof Blob ? data : new Blob([data.slice().buffer], { type: mimeType });
   const safeName = (filename || 'document.pdf').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
 
@@ -521,13 +516,16 @@ export async function triggerDownload(
         suggestedName: safeName,
         ...(types.length > 0 ? { types } : {}),
       });
+      if (typeof handle.createWritable !== 'function') {
+        throw new Error('Save handle does not support createWritable');
+      }
       const writable = await handle.createWritable();
       await writable.write(blob);
       await writable.close();
-      return true;
+      return { saved: true, savedName: handle.name || safeName, handle };
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        return false;
+        return { saved: false };
       }
       // Fall back to standard browser download when cross-origin iframe or browser blocks picker
     }
@@ -541,5 +539,14 @@ export async function triggerDownload(
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 10000);
-  return true;
+  return { saved: true, savedName: safeName };
+}
+
+export async function triggerDownload(
+  data: Uint8Array | Blob,
+  filename: string,
+  mimeType = 'application/pdf',
+): Promise<boolean> {
+  const result = await triggerSaveAs(data, filename, mimeType);
+  return result.saved;
 }

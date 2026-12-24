@@ -7,11 +7,11 @@ import {
   Check,
   ChevronDown,
   Copy,
-  Download,
   Eye,
   FileOutput,
   FilePlus2,
   GripVertical,
+  HardDrive,
   ImagePlus,
   Loader2,
   MoreHorizontal,
@@ -19,7 +19,6 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
-  Save,
   Scissors,
   Trash2,
   Undo2,
@@ -69,6 +68,7 @@ type OpenDropdown = 'none' | 'select' | 'insert' | 'more';
 
 export interface ReaderOrganizeViewHandle {
   buildUpdatedBytes: () => Promise<{ bytes: Uint8Array; hasChanges: boolean } | null>;
+  markSaved: () => void;
 }
 
 interface ReaderOrganizeViewProps {
@@ -80,6 +80,7 @@ interface ReaderOrganizeViewProps {
   initialPage: number;
   canOverwrite: boolean;
   isGenerated?: boolean;
+  isDirty?: boolean;
   onHasChangesChange?: (hasChanges: boolean) => void;
   onSaveClick: () => void | Promise<void>;
   onClose: () => void | Promise<void>;
@@ -145,6 +146,7 @@ export const ReaderOrganizeView = forwardRef<ReaderOrganizeViewHandle, ReaderOrg
       initialPage,
       canOverwrite,
       isGenerated = false,
+      isDirty = false,
       onHasChangesChange,
       onSaveClick,
       onClose,
@@ -413,6 +415,11 @@ export const ReaderOrganizeView = forwardRef<ReaderOrganizeViewHandle, ReaderOrg
           setIsBusy(false);
           setBusyLabel('');
         }
+      },
+      markSaved: () => {
+        setHasChanges(false);
+        hasChangesRef.current = false;
+        onHasChangesChange?.(false);
       },
     }));
 
@@ -1227,27 +1234,25 @@ export const ReaderOrganizeView = forwardRef<ReaderOrganizeViewHandle, ReaderOrg
 
               <button
                 type="button"
-                disabled={isBusy}
+                disabled={isBusy || !(hasChanges || isDirty)}
                 onClick={() => void onSaveClick()}
                 title={
-                  isGenerated
-                    ? 'แท็บจากการแยกไฟล์: บันทึกแบบเลือกตำแหน่งจัดเก็บใหม่ (Save As) ไม่ทับไฟล์เดิม'
-                    : canOverwrite
-                      ? 'บันทึกการแก้ไขทับไฟล์เดิมทันที (Ctrl+S)'
-                      : 'บันทึกไฟล์ PDF (เลือกตำแหน่งจัดเก็บ / Save As)'
+                  !(hasChanges || isDirty)
+                    ? 'ยังไม่มีการแก้ไขไฟล์'
+                    : isGenerated
+                      ? 'แท็บจากการแยกไฟล์: บันทึกแบบเลือกตำแหน่งจัดเก็บใหม่ (Save As) ไม่ทับไฟล์เดิม'
+                      : canOverwrite
+                        ? 'บันทึกการแก้ไขทับไฟล์เดิมทันที (Ctrl+S)'
+                        : 'บันทึกไฟล์ PDF (เลือกตำแหน่งจัดเก็บ / Save As)'
                 }
-                className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
-                  hasChanges
-                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
-                    : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200'
+                className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-full transition-colors ${
+                  hasChanges || isDirty
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs cursor-pointer disabled:opacity-50'
+                    : 'bg-slate-200 text-slate-400 border border-slate-200 cursor-not-allowed'
                 }`}
               >
-                {isGenerated ? (
-                  <Download className="w-3.5 h-3.5" />
-                ) : (
-                  <Save className="w-3.5 h-3.5" />
-                )}
-                <span>{isGenerated ? 'บันทึกเป็น' : canOverwrite ? 'บันทึก' : 'บันทึกไฟล์'}</span>
+                <HardDrive className="w-3.5 h-3.5" />
+                <span>บันทึก</span>
               </button>
 
               <button
