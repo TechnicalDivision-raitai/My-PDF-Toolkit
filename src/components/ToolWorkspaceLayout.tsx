@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Download,
+  Eye,
   HelpCircle,
   Loader2,
   RotateCcw,
@@ -12,6 +13,7 @@ import {
 import { CATEGORIES, CategoryId, TOOLS, ToolDefinition, ToolId } from '../types/tools';
 import { UpdatedSourceDocument, useToolNavigation } from '../contexts/ToolNavigationContext';
 import { formatFileSize, triggerDownload } from '../utils/pdfCore';
+import { ResultPreviewModal } from './ResultPreviewModal';
 import { ToolIcon } from './ToolIcon';
 
 export interface ProcessedResult {
@@ -54,8 +56,10 @@ export function ToolWorkspaceLayout({
   const isInsideReader = Boolean(nav?.isInsideReader);
   const [forwardOpen, setForwardOpen] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [isPreviewOpen, setIsPreviewOpen] = useState(false);
   const forwardRef = useRef<HTMLDivElement>(null);
   const handledReaderResultRef = useRef<ProcessedResult | null>(null);
+  const lastPreviewedResultRef = useRef<ProcessedResult | null>(null);
 
   const resultSize =
     result?.data instanceof Blob ? result.data.size : result?.data?.byteLength ?? 0;
@@ -85,6 +89,28 @@ export function ToolWorkspaceLayout({
       nav.onReaderResult(result);
     }
   }, [isInsideReader, nav, result, isProcessing]);
+
+  useEffect(() => {
+    if (!result) {
+      lastPreviewedResultRef.current = null;
+      setIsPreviewOpen(false);
+      return;
+    }
+    if (!isInsideReader && !isProcessing && lastPreviewedResultRef.current !== result) {
+      lastPreviewedResultRef.current = result;
+      setIsPreviewOpen(true);
+    }
+  }, [isInsideReader, result, isProcessing]);
+
+  const handleDownloadResult = async () => {
+    if (!result || isDownloading) return;
+    setIsDownloading(true);
+    try {
+      await triggerDownload(result.data, result.filename, result.mimeType);
+    } finally {
+      setIsDownloading(false);
+    }
+  };
 
   useEffect(() => {
     if (!forwardOpen) return;
@@ -291,18 +317,21 @@ export function ToolWorkspaceLayout({
               </div>
             )}
 
+            {!isInsideReader && (
+              <button
+                type="button"
+                onClick={() => setIsPreviewOpen(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-emerald-800 bg-white hover:bg-emerald-50 border border-emerald-300 rounded-lg shadow-2xs transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Eye className="w-4 h-4" />
+                <span>ดูตัวอย่าง</span>
+              </button>
+            )}
+
             <button
               type="button"
               disabled={isDownloading}
-              onClick={async () => {
-                if (isDownloading) return;
-                setIsDownloading(true);
-                try {
-                  await triggerDownload(result.data, result.filename, result.mimeType);
-                } finally {
-                  setIsDownloading(false);
-                }
-              }}
+              onClick={() => void handleDownloadResult()}
               className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg shadow-xs transition-colors whitespace-nowrap cursor-pointer"
             >
               <Download className="w-4 h-4" />
@@ -335,6 +364,16 @@ export function ToolWorkspaceLayout({
           ))}
         </ol>
       </div>
+
+      {!isInsideReader && (
+        <ResultPreviewModal
+          isOpen={isPreviewOpen}
+          result={result}
+          isDownloading={isDownloading}
+          onClose={() => setIsPreviewOpen(false)}
+          onDownload={() => void handleDownloadResult()}
+        />
+      )}
     </div>
   );
 }
