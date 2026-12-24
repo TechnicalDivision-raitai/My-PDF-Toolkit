@@ -9,12 +9,14 @@ import {
   ChevronUp,
   Download,
   FileText,
+  LayoutGrid,
   Loader2,
   Maximize2,
   PanelLeft,
   Plus,
   Printer,
   RotateCw,
+  Save,
   ScrollText,
   UploadCloud,
   Wrench,
@@ -28,26 +30,33 @@ import {
   ToolNavigationContext,
 } from '../../../contexts/ToolNavigationContext';
 import {
+  canUseNativeFilePicker,
   closePdfJsDocument,
   formatFileSize,
   loadPdfJsDocument,
+  OpenedFileEntry,
+  openPdfFilesWithHandles,
+  overwriteFileWithHandle,
   PdfJsDoc,
   PdfPasswordCancelledError,
   readFileAsBytes,
   renderPdfJsPageToCanvas,
   renderPdfJsPageToDataUrl,
   triggerDownload,
+  WritableFileHandle,
 } from '../../../utils/pdfCore';
 import { FileDropzone } from '../../FileDropzone';
 import { ToolIcon } from '../../ToolIcon';
 import { ToolRunner } from '../../ToolRunner';
 import { ToolWorkspaceLayout } from '../../ToolWorkspaceLayout';
+import { ReaderOrganizeView, ReaderOrganizeViewHandle } from './ReaderOrganizeView';
 
 interface Props {
   tool: ToolDefinition;
   onBack: () => void;
   initialFile?: File | null;
   initialFiles?: File[] | null;
+  initialFileEntries?: OpenedFileEntry[] | null;
   onForwardFile?: (targetToolId: ToolId, file: File) => void;
   onUnsavedChange?: (hasUnsaved: boolean, dirtyNames: string[]) => void;
 }
@@ -63,6 +72,7 @@ interface PageSize {
 interface ReaderTab {
   id: string;
   file: File;
+  fileHandle?: WritableFileHandle;
   bytes: Uint8Array;
   pdfDoc: PdfJsDoc;
   numPages: number;
@@ -76,6 +86,7 @@ interface ReaderTab {
   scrollCustomZoom: number;
   rotationOffset: number;
   isDirty?: boolean;
+  isGenerated?: boolean;
 }
 
 const FORWARDABLE_TOOLS = TOOLS.filter(
@@ -89,6 +100,7 @@ export function PdfReaderTool({
   onBack,
   initialFile,
   initialFiles,
+  initialFileEntries,
   onUnsavedChange,
 }: Props) {
   const [tabs, setTabs] = useState<ReaderTab[]>([]);
@@ -97,6 +109,9 @@ export function PdfReaderTool({
 
   // Collapsed by default for maximum reading area; can toggle via toolbar or edge tab
   const [showSidebar, setShowSidebar] = useState(false);
+  const [organizeMode, setOrganizeMode] = useState(false);
+  const [organizeHasChanges, setOrganizeHasChanges] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [viewportSize, setViewportSize] = useState({ width: 960, height: 700 });
 
   const [isProcessing, setIsProcessing] = useState(false);
@@ -122,6 +137,7 @@ export function PdfReaderTool({
   const tabsRef = useRef<ReaderTab[]>([]);
   tabsRef.current = tabs;
 
+  const organizeViewRef = useRef<ReaderOrganizeViewHandle>(null);
   const addFileInputRef = useRef<HTMLInputElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const singleCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -133,6 +149,7 @@ export function PdfReaderTool({
 
   const handledSingleRef = useRef<File | null>(null);
   const handledBatchRef = useRef<File[] | null>(null);
+  const handledEntriesRef = useRef<OpenedFileEntry[] | null>(null);
   const lastWheelTurnRef = useRef(0);
   const wheelDeltaAccRef = useRef(0);
   const programmaticScrollUntilRef = useRef(0);
@@ -166,7 +183,7 @@ export function PdfReaderTool({
 
   // Warn user before closing browser/PWA window when any tab has unsaved edits
   useEffect(() => {
-    const dirtyTabs = tabs.filter((t) => t.isDirty);
+    const dirtyTabs = tabs.filter((t) => t.isDirty || (organizeHasChanges && t.id === activeTab?.id));
     const hasUnsaved = dirtyTabs.length > 0;
     onUnsavedChange?.(
       hasUnsaved,
@@ -180,7 +197,7 @@ export function PdfReaderTool({
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [tabs, onUnsavedChange]);
+  }, [tabs, organizeHasChanges, activeTab?.id, onUnsavedChange]);
 
   // Sync page number input when switching tabs or pages
   useEffect(() => {
@@ -234,7 +251,7 @@ export function PdfReaderTool({
   // Observe main reading viewport dimensions for crisp Fit-to-Window & Fit-to-Width sizing
   useEffect(() => {
     const el = viewportRef.current;
-    if (!el || !activeTab) return;
+    if (!el || !activeTab || organizeMode) return;
 
     const updateSize = () => {
       setViewportSize({
@@ -247,7 +264,7 @@ export function PdfReaderTool({
     const observer = new ResizeObserver(updateSize);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [Boolean(activeTab)]);
+  }, [Boolean(activeTab), organizeMode]);
 
   const getRotatedPageSize = (tab: ReaderTab, pageNum: number): PageSize => {
     const raw = tab.pageSizes[pageNum] ?? { width: 595, height: 842 };
@@ -329,6 +346,7 @@ export function PdfReaderTool({
     activeTab?.currentPage,
     activeTab?.rotationOffset,
     effectiveZoom,
+    organizeMode,
   ]);
 
   // Render Continuous Scroll Mode pages (prioritize currentPage area, then rest)
@@ -374,7 +392,14 @@ export function PdfReaderTool({
     return () => {
       cancelled = true;
     };
-  }, [activeTab?.id, activeTab?.pdfDoc, activeTab?.viewMode, activeTab?.rotationOffset, effectiveZoom]);
+  }, [
+    activeTab?.id,
+    activeTab?.pdfDoc,
+    activeTab?.viewMode,
+    activeTab?.rotationOffset,
+    effectiveZoom,
+    organizeMode,
+  ]);
 
   // Reset or align scroll position when switching tabs
   useEffect(() => {
@@ -458,11 +483,19 @@ export function PdfReaderTool({
     }
   };
 
-  // Keyboard navigation (Arrow keys / PageUp / PageDown)
+  // Keyboard navigation (Arrow keys / PageUp / PageDown) & Ctrl+S direct save
   useEffect(() => {
-    if (!activeTab || activeTab.numPages <= 1 || embeddedTool) return;
+    if (!activeTab || embeddedTool) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleSaveTab(activeTab);
+        return;
+      }
+
+      if (organizeMode || activeTab.numPages <= 1) return;
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -493,14 +526,21 @@ export function PdfReaderTool({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab?.id, activeTab?.numPages, activeTab?.currentPage, activeTab?.viewMode, Boolean(embeddedTool)]);
+  }, [
+    activeTab?.id,
+    activeTab?.numPages,
+    activeTab?.currentPage,
+    activeTab?.viewMode,
+    Boolean(embeddedTool),
+    organizeMode,
+  ]);
 
-  const openFilesAsTabs = async (
-    incomingFiles: File[],
-    options?: { markDirty?: boolean },
+  const openEntriesAsTabs = async (
+    incomingEntries: OpenedFileEntry[],
+    options?: { markDirty?: boolean; isGenerated?: boolean },
   ) => {
-    const validPdfs = incomingFiles.filter(
-      (f) => f.name.toLowerCase().endsWith('.pdf') || f.type === 'application/pdf',
+    const validPdfs = incomingEntries.filter(
+      ({ file: f }) => f.name.toLowerCase().endsWith('.pdf') || f.type === 'application/pdf',
     );
     if (validPdfs.length === 0) {
       setError('กรุณาเลือกไฟล์นามสกุล .pdf เท่านั้น');
@@ -526,7 +566,7 @@ export function PdfReaderTool({
 
     try {
       for (let i = 0; i < validPdfs.length; i++) {
-        const f = validPdfs[i];
+        const { file: f, handle } = validPdfs[i];
         if (!hadTabsOpen) {
           setProgressLabel(`กำลังเปิดไฟล์ (${i + 1}/${validPdfs.length}): ${f.name}`);
         }
@@ -557,6 +597,7 @@ export function PdfReaderTool({
           createdTabs.push({
             id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`,
             file: f,
+            fileHandle: options?.isGenerated ? undefined : handle,
             bytes: data,
             pdfDoc: doc,
             numPages: total,
@@ -570,6 +611,7 @@ export function PdfReaderTool({
             scrollCustomZoom: 1,
             rotationOffset: 0,
             isDirty: Boolean(options?.markDirty),
+            isGenerated: Boolean(options?.isGenerated),
           });
         } catch (err) {
           if (err instanceof PdfPasswordCancelledError) {
@@ -594,7 +636,40 @@ export function PdfReaderTool({
     }
   };
 
-  // Load forwarded initialFile or OS launchQueue initialFiles into tabs
+  const openFilesAsTabs = async (
+    incomingFiles: File[],
+    options?: { markDirty?: boolean; isGenerated?: boolean },
+  ) => {
+    await openEntriesAsTabs(
+      incomingFiles.map((file) => ({ file })),
+      options,
+    );
+  };
+
+  const handleBrowseWithHandle = (): boolean | Promise<boolean> => {
+    if (!canUseNativeFilePicker()) return false;
+    return openPdfFilesWithHandles(true).then(async (entries) => {
+      if (entries === null) return false; // fall back to <input type="file">
+      if (entries.length > 0) {
+        await openEntriesAsTabs(entries);
+      }
+      return true;
+    });
+  };
+
+  // Load forwarded initialFile or OS launchQueue initialFiles/entries into tabs
+  useEffect(() => {
+    if (
+      initialFileEntries &&
+      initialFileEntries.length > 0 &&
+      handledEntriesRef.current !== initialFileEntries
+    ) {
+      handledEntriesRef.current = initialFileEntries;
+      void openEntriesAsTabs(initialFileEntries);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialFileEntries]);
+
   useEffect(() => {
     if (initialFiles && initialFiles.length > 0 && handledBatchRef.current !== initialFiles) {
       handledBatchRef.current = initialFiles;
@@ -642,37 +717,162 @@ export function PdfReaderTool({
     setError(null);
   };
 
-  const handleCloseTab = (tabId: string) => {
+  const handleCloseTab = async (tabId: string) => {
     const closing = tabs.find((t) => t.id === tabId);
     if (!closing) return;
-    if (closing.isDirty) {
-      setPendingCloseConfirm({ type: 'single', tab: closing });
+    if (closing.isDirty || (organizeMode && organizeHasChanges && closing.id === activeTab?.id)) {
+      if (organizeMode && organizeHasChanges && closing.id === activeTab?.id) {
+        const flushed = await flushOrganizeChangesToTab(closing.id);
+        const latest = tabsRef.current.find((t) => t.id === tabId) ?? closing;
+        setPendingCloseConfirm({
+          type: 'single',
+          tab: flushed ? latest : closing,
+        });
+      } else {
+        setPendingCloseConfirm({ type: 'single', tab: closing });
+      }
       return;
     }
+    if (closing.id === activeTab?.id) setOrganizeMode(false);
     performCloseTab(tabId);
   };
 
   const handleCloseAllTabs = () => {
-    const dirtyTabs = tabs.filter((t) => t.isDirty);
+    const dirtyTabs = tabs.filter(
+      (t) => t.isDirty || (organizeMode && organizeHasChanges && t.id === activeTab?.id),
+    );
     if (dirtyTabs.length > 0) {
       setPendingCloseConfirm({ type: 'all', dirtyTabs });
       return;
     }
+    setOrganizeMode(false);
     performCloseAllTabs();
   };
 
+  const flushOrganizeChangesToTab = async (
+    targetTabId: string,
+    markDirty = true,
+  ): Promise<Uint8Array | null> => {
+    if (!organizeMode || !organizeViewRef.current || activeTab?.id !== targetTabId) {
+      return tabsRef.current.find((t) => t.id === targetTabId)?.bytes ?? null;
+    }
+    const result = await organizeViewRef.current.buildUpdatedBytes();
+    if (!result) return null;
+    if (!result.hasChanges) return result.bytes;
+
+    await updateSourceTabFromBytes(targetTabId, result.bytes, undefined, markDirty);
+    setOrganizeHasChanges(false);
+    return result.bytes;
+  };
+
+  // Save directly over original file when a writable FileSystemFileHandle exists (no Save As!),
+  // otherwise fall back to Save As dialog (triggerDownload).
+  const handleSaveTab = async (tab: ReaderTab): Promise<boolean> => {
+    if (isSaving) return false;
+    setIsSaving(true);
+    setError(null);
+    try {
+      let bytesToSave = tab.bytes;
+      if (organizeMode && tab.id === activeTab?.id && organizeHasChanges) {
+        const flushed = await flushOrganizeChangesToTab(tab.id, true);
+        if (!flushed) return false;
+        bytesToSave = flushed;
+      }
+
+      if (!tab.isGenerated && tab.fileHandle) {
+        const outcome = await overwriteFileWithHandle(
+          tab.fileHandle,
+          bytesToSave,
+          'application/pdf',
+        );
+        if (outcome === 'saved') {
+          setTabs((prev) =>
+            prev.map((t) => (t.id === tab.id ? { ...t, bytes: bytesToSave, isDirty: false } : t)),
+          );
+          setOrganizeHasChanges(false);
+          setReaderBanner(`บันทึกทับไฟล์ "${tab.file.name}" เรียบร้อยแล้ว`);
+          return true;
+        }
+        if (outcome === 'cancelled') {
+          return false;
+        }
+      }
+
+      // Fallback when opened without writable handle (e.g. drag-and-drop or preview iframe)
+      const saved = await triggerDownload(bytesToSave, tab.file.name, 'application/pdf');
+      if (saved) {
+        setTabs((prev) =>
+          prev.map((t) => (t.id === tab.id ? { ...t, bytes: bytesToSave, isDirty: false } : t)),
+        );
+        setOrganizeHasChanges(false);
+        setReaderBanner(`บันทึกไฟล์ "${tab.file.name}" เรียบร้อยแล้ว`);
+      }
+      return saved;
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // Explicit Save As / Download (always prompts for save location)
   const handleDownloadTab = async (tab: ReaderTab): Promise<boolean> => {
-    const saved = await triggerDownload(tab.bytes, tab.file.name, 'application/pdf');
-    if (saved && tab.isDirty) {
-      setTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, isDirty: false } : t)));
+    let bytesToSave = tab.bytes;
+    if (organizeMode && tab.id === activeTab?.id && organizeHasChanges) {
+      const flushed = await flushOrganizeChangesToTab(tab.id, true);
+      if (!flushed) return false;
+      bytesToSave = flushed;
+    }
+    const saved = await triggerDownload(bytesToSave, tab.file.name, 'application/pdf');
+    if (saved) {
+      setTabs((prev) =>
+        prev.map((t) => (t.id === tab.id ? { ...t, bytes: bytesToSave, isDirty: false } : t)),
+      );
+      setOrganizeHasChanges(false);
     }
     return saved;
+  };
+
+  const handleCloseOrganizeMode = async () => {
+    if (activeTab && organizeHasChanges) {
+      const flushed = await flushOrganizeChangesToTab(activeTab.id, true);
+      if (!flushed) return;
+      setReaderBanner(`อัปเดตลำดับ/การแก้ไขหน้าใน "${activeTab.file.name}" แล้ว (กดบันทึกเพื่อทับไฟล์เดิม)`);
+    }
+    setOrganizeHasChanges(false);
+    setOrganizeMode(false);
+  };
+
+  const handleToggleOrganizeMode = async () => {
+    setShowForwardMenu(false);
+    setShowZoomMenu(false);
+    if (organizeMode) {
+      await handleCloseOrganizeMode();
+    } else {
+      setEmbeddedTool(null);
+      setOrganizeHasChanges(false);
+      setOrganizeMode(true);
+    }
+  };
+
+  const handleSwitchTab = async (nextTabId: string) => {
+    if (activeTab && nextTabId === activeTab.id) return;
+    if (activeTab && organizeMode && organizeHasChanges) {
+      await flushOrganizeChangesToTab(activeTab.id, true);
+    }
+    setOrganizeHasChanges(false);
+    setActiveTabId(nextTabId);
   };
 
   const handleOpenToolInReader = (targetId: ToolId, sourceFile: File, sourceTabId: string) => {
     setShowForwardMenu(false);
     setShowZoomMenu(false);
     setReaderBanner(null);
+    if (targetId === 'organize') {
+      setEmbeddedTool(null);
+      setOrganizeHasChanges(false);
+      setOrganizeMode(true);
+      return;
+    }
+    setOrganizeMode(false);
     setEmbeddedTool({ toolId: targetId, file: sourceFile, sourceTabId, key: Date.now() });
   };
 
@@ -680,6 +880,7 @@ export function PdfReaderTool({
     sourceTabId: string,
     newBytes: Uint8Array,
     newFilename?: string,
+    markDirty = true,
   ): Promise<boolean> => {
     const targetTab = tabsRef.current.find((t) => t.id === sourceTabId);
     if (!targetTab) return false;
@@ -716,7 +917,7 @@ export function PdfReaderTool({
               currentPage: Math.min(t.currentPage, newTotal),
               thumbs: loadedThumbs,
               pageSizes: sizes,
-              isDirty: true,
+              isDirty: markDirty,
             }
           : t,
       ),
@@ -758,11 +959,11 @@ export function PdfReaderTool({
         lastModified: Date.now(),
       });
       setEmbeddedTool(null);
-      await openFilesAsTabs([nextFile], { markDirty: true });
+      await openFilesAsTabs([nextFile], { markDirty: true, isGenerated: true });
       setReaderBanner(
         sourceUpdated
-          ? `เปิดแท็บใหม่ "${result.filename}" และลบหน้าที่แยกออกจากเอกสารเดิมแล้ว (กรุณากดบันทึกไฟล์ที่มีจุดสีส้มก่อนปิด)`
-          : `เปิดแท็บใหม่ "${result.filename}" แล้ว สามารถตรวจสอบและกดบันทึกได้ทันที (แท็บเดิมยังคงอยู่)`,
+          ? `เปิดแท็บใหม่ "${result.filename}" (บันทึกแบบ Save As) และลบหน้าที่แยกออกจากเอกสารเดิมแล้ว`
+          : `เปิดแท็บใหม่ "${result.filename}" แล้ว (แท็บแยกไฟล์จะบันทึกแบบ Save As ไม่ทับไฟล์เดิม)`,
       );
       return;
     }
@@ -787,11 +988,11 @@ export function PdfReaderTool({
             );
           }
           setEmbeddedTool(null);
-          await openFilesAsTabs(extractedFiles, { markDirty: true });
+          await openFilesAsTabs(extractedFiles, { markDirty: true, isGenerated: true });
           setReaderBanner(
             sourceUpdated
-              ? `เปิดแท็บใหม่ ${extractedFiles.length} ไฟล์ และลบหน้าที่แยกออกจากเอกสารเดิมแล้ว (กรุณากดบันทึกไฟล์ที่มีจุดสีส้มก่อนปิด)`
-              : `เปิดแท็บใหม่ ${extractedFiles.length} ไฟล์แล้ว สามารถเลือกดูและกดบันทึกแต่ละแท็บได้ทันที (แท็บเดิมยังคงอยู่)`,
+              ? `เปิดแท็บใหม่ ${extractedFiles.length} ไฟล์ (บันทึกแบบ Save As) และลบหน้าที่แยกออกจากเอกสารเดิมแล้ว`
+              : `เปิดแท็บใหม่ ${extractedFiles.length} ไฟล์แล้ว (แท็บแยกไฟล์จะบันทึกแบบ Save As ไม่ทับไฟล์เดิม)`,
           );
         } else if (sourceUpdated) {
           setReaderBanner(
@@ -925,8 +1126,9 @@ export function PdfReaderTool({
           multiple
           category={tool.category}
           title="ลากไฟล์ PDF มาวางที่นี่เพื่อเปิดอ่านเอกสาร (เลือกได้หลายไฟล์พร้อมกัน)"
-          subtitle="รองรับการเปิดอ่านหลายไฟล์แบบแยกแท็บ แสดงผลเต็มหน้าจอและเลื่อนเมาส์อ่านได้สะดวก"
+          subtitle="รองรับการเปิดอ่านหลายไฟล์แบบแยกแท็บ จัดระเบียบหน้า และกดบันทึกทับไฟล์เดิมได้ทันที"
           onFilesSelected={openFilesAsTabs}
+          onBrowseClick={handleBrowseWithHandle}
         />
       </ToolWorkspaceLayout>
     );
@@ -986,15 +1188,23 @@ export function PdfReaderTool({
               role="tab"
               aria-selected={isActive}
               tabIndex={0}
-              onClick={() => setActiveTabId(tab.id)}
+              onClick={() => void handleSwitchTab(tab.id)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
-                  setActiveTabId(tab.id);
+                  void handleSwitchTab(tab.id);
                 }
               }}
               title={`${tab.file.name} (${tab.numPages} หน้า · ${formatFileSize(tab.file.size)})${
-                tab.isDirty ? ' — มีการแก้ไขที่ยังไม่ได้บันทึก' : ''
+                tab.isGenerated
+                  ? ' — แท็บจากการแยกไฟล์ (บันทึกแบบ Save As)'
+                  : tab.fileHandle
+                    ? ' — เปิดจากไฟล์ (บันทึกทับไฟล์เดิมได้)'
+                    : ''
+              }${
+                tab.isDirty || (organizeHasChanges && isActive)
+                  ? ' — มีการแก้ไขที่ยังไม่ได้บันทึก'
+                  : ''
               }`}
               className={`group flex items-center gap-1.5 pl-2.5 pr-1.5 py-1.5 text-xs rounded-t-lg border-t border-x transition-colors cursor-pointer shrink-0 select-none ${
                 isActive
@@ -1007,7 +1217,7 @@ export function PdfReaderTool({
                   isActive ? 'text-[#F05A3C]' : 'text-slate-500'
                 }`}
               />
-              {tab.isDirty && (
+              {(tab.isDirty || (organizeHasChanges && isActive)) && (
                 <span
                   title="ยังไม่ได้บันทึกไฟล์"
                   className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
@@ -1023,7 +1233,7 @@ export function PdfReaderTool({
                 title={`ปิดแท็บ ${tab.file.name}`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleCloseTab(tab.id);
+                  void handleCloseTab(tab.id);
                 }}
                 className="p-0.5 rounded hover:bg-slate-300/70 text-slate-400 hover:text-slate-800 transition-colors cursor-pointer"
               >
@@ -1035,7 +1245,16 @@ export function PdfReaderTool({
 
         <button
           type="button"
-          onClick={() => addFileInputRef.current?.click()}
+          onClick={() => {
+            const result = handleBrowseWithHandle();
+            if (typeof result === 'boolean') {
+              if (!result) addFileInputRef.current?.click();
+              return;
+            }
+            void result.then((handled) => {
+              if (!handled) addFileInputRef.current?.click();
+            });
+          }}
           disabled={isAddingTabs}
           title="เปิดไฟล์ PDF เพิ่มในแท็บใหม่"
           className="inline-flex items-center gap-1 px-2.5 py-1.5 mb-0.5 text-xs font-medium text-slate-700 hover:text-slate-900 hover:bg-white/80 rounded-md transition-colors shrink-0 cursor-pointer disabled:opacity-50"
@@ -1255,39 +1474,77 @@ export function PdfReaderTool({
           </button>
         </div>
 
-        {/* Right: Print, Download, Forward */}
+        {/* Right: Organize Pages Toggle, Save (overwrite), Save As, Print, Forward */}
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={handlePrint}
-            title="พิมพ์เอกสาร"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded-md cursor-pointer"
+            onClick={() => void handleToggleOrganizeMode()}
+            title={
+              organizeMode
+                ? 'ปิดโหมดจัดระเบียบหน้าเพื่อกลับสู่โหมดอ่าน'
+                : 'เปิดโหมดจัดระเบียบหน้า PDF ภายในหน้านี้'
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors cursor-pointer whitespace-nowrap ${
+              organizeMode
+                ? 'bg-emerald-600 text-white border-emerald-700 shadow-2xs'
+                : 'bg-white text-emerald-700 border-emerald-300 hover:bg-emerald-50'
+            }`}
           >
-            <Printer className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">พิมพ์</span>
+            <LayoutGrid className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">จัดระเบียบ PDF</span>
           </button>
 
           <button
             type="button"
-            onClick={() => void handleDownloadTab(activeTab)}
-            title={
-              activeTab.isDirty
-                ? 'ไฟล์นี้มีการแก้ไขที่ยังไม่ได้บันทึก กดเพื่อบันทึก/ดาวน์โหลด'
-                : 'ดาวน์โหลดไฟล์ PDF'
-            }
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold bg-[#F05A3C] hover:bg-[#e0482a] text-white rounded-md cursor-pointer"
+            onClick={handlePrint}
+            title="พิมพ์เอกสาร"
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded-md cursor-pointer"
           >
-            <Download className="w-3.5 h-3.5" />
+            <Printer className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            disabled={isSaving}
+            onClick={() => void handleSaveTab(activeTab)}
+            title={
+              activeTab.isGenerated
+                ? 'แท็บจากการแยกไฟล์: บันทึกแบบเลือกตำแหน่งจัดเก็บใหม่ (Save As) จะไม่ทับไฟล์เดิม'
+                : activeTab.fileHandle
+                  ? 'บันทึกไฟล์ทับต้นฉบับโดยตรง (Ctrl+S)'
+                  : 'บันทึกไฟล์ PDF (เลือกตำแหน่งจัดเก็บ / Save As)'
+            }
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold bg-[#F05A3C] hover:bg-[#e0482a] disabled:opacity-60 text-white rounded-md cursor-pointer whitespace-nowrap"
+          >
+            {isSaving ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : activeTab.isGenerated ? (
+              <Download className="w-3.5 h-3.5" />
+            ) : (
+              <Save className="w-3.5 h-3.5" />
+            )}
             <span className="hidden sm:inline">
-              {activeTab.isDirty ? 'บันทึกไฟล์' : 'ดาวน์โหลด'}
+              {activeTab.isGenerated ? 'บันทึกเป็น' : 'บันทึก'}
             </span>
-            {activeTab.isDirty && (
+            {(activeTab.isDirty || organizeHasChanges) && (
               <span
                 aria-hidden="true"
                 className="w-2 h-2 rounded-full bg-amber-300 ring-1 ring-white/80 shrink-0"
               />
             )}
           </button>
+
+          {!activeTab.isGenerated && (
+            <button
+              type="button"
+              onClick={() => void handleDownloadTab(activeTab)}
+              title="บันทึกเป็น / ดาวน์โหลดไฟล์ PDF (เลือกตำแหน่งจัดเก็บ)"
+              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded-md cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">บันทึกเป็น</span>
+            </button>
+          )}
 
           <div
             className="relative flex items-center gap-1 pl-1 border-l border-slate-300"
@@ -1382,14 +1639,20 @@ export function PdfReaderTool({
             <span className="truncate">{readerBanner}</span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => handleDownloadTab(activeTab)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition-colors cursor-pointer"
-            >
-              <Download className="w-3 h-3" />
-              <span>บันทึกไฟล์นี้</span>
-            </button>
+            {(activeTab.isDirty || organizeHasChanges) && (
+              <button
+                type="button"
+                onClick={() => void handleSaveTab(activeTab)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition-colors cursor-pointer"
+              >
+                {activeTab.isGenerated ? (
+                  <Download className="w-3 h-3" />
+                ) : (
+                  <Save className="w-3 h-3" />
+                )}
+                <span>{activeTab.isGenerated ? 'บันทึกเป็น (Save As)' : 'บันทึกไฟล์นี้'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setReaderBanner(null)}
@@ -1401,122 +1664,155 @@ export function PdfReaderTool({
         </div>
       )}
 
-      {/* Main Reader Body: Collapsible Thumbnail Sidebar + Full-Height Dark-Backdrop Viewport */}
-      <div className="flex-1 flex min-h-0 overflow-hidden relative">
-        {showSidebar && (
-          <aside className="w-44 sm:w-52 bg-slate-100 border-r border-slate-300 overflow-y-auto p-2.5 space-y-2.5 shrink-0">
-            <div className="px-1 py-0.5 text-[11px] font-semibold text-slate-500 flex items-center justify-between">
-              <span>สารบัญหน้า</span>
-              <span className="font-mono">{activeTab.numPages} หน้า</span>
-            </div>
-            {activeTab.thumbs.map((src, idx) => {
-              const pageNum = idx + 1;
-              const active = pageNum === activeTab.currentPage;
-              return (
-                <button
-                  key={`${activeTab.id}-thumb-${pageNum}`}
-                  ref={(el) => {
-                    thumbButtonRefs.current[pageNum] = el;
-                  }}
-                  type="button"
-                  onClick={() => handleJumpPage(pageNum)}
-                  className={`w-full rounded-lg border-2 overflow-hidden bg-white transition-all cursor-pointer ${
-                    active
-                      ? 'border-[#F05A3C] ring-2 ring-orange-200'
-                      : 'border-slate-300 hover:border-slate-400'
-                  }`}
-                >
-                  <img
-                    src={src}
-                    alt={`หน้า ${pageNum}`}
-                    className="w-full h-auto block bg-white"
-                  />
-                  <div
-                    className={`py-1 text-center text-[11px] font-mono border-t ${
+      {/* Main Body: Inline Organize Pages Mode OR Reading Viewport */}
+      {organizeMode ? (
+        <ReaderOrganizeView
+          ref={organizeViewRef}
+          tabId={activeTab.id}
+          fileName={activeTab.file.name}
+          initialBytes={activeTab.bytes}
+          initialThumbs={activeTab.thumbs}
+          initialPageSizes={activeTab.pageSizes}
+          initialPage={activeTab.currentPage}
+          canOverwrite={!activeTab.isGenerated && Boolean(activeTab.fileHandle)}
+          isGenerated={Boolean(activeTab.isGenerated)}
+          onHasChangesChange={setOrganizeHasChanges}
+          onSaveClick={() => {
+            void handleSaveTab(activeTab);
+          }}
+          onClose={handleCloseOrganizeMode}
+          onError={setError}
+          onExtractFiles={async (extractedFiles, { deletedFromSource, updatedSourceBytes }) => {
+            if (deletedFromSource && updatedSourceBytes) {
+              await updateSourceTabFromBytes(activeTab.id, updatedSourceBytes, undefined, true);
+            }
+            await openFilesAsTabs(extractedFiles, { markDirty: true, isGenerated: true });
+            setOrganizeMode(false);
+            setOrganizeHasChanges(false);
+            setReaderBanner(
+              deletedFromSource
+                ? `เปิดแท็บใหม่ ${extractedFiles.length} ไฟล์ (บันทึกแบบ Save As) และลบหน้าที่แยกออกจากเอกสารเดิมแล้ว`
+                : `เปิดแท็บใหม่ ${extractedFiles.length} ไฟล์แล้ว (แท็บแยกไฟล์จะบันทึกแบบ Save As ไม่ทับไฟล์เดิม)`,
+            );
+          }}
+        />
+      ) : (
+        <div className="flex-1 flex min-h-0 overflow-hidden relative">
+          {showSidebar && (
+            <aside className="w-44 sm:w-52 bg-slate-100 border-r border-slate-300 overflow-y-auto p-2.5 space-y-2.5 shrink-0">
+              <div className="px-1 py-0.5 text-[11px] font-semibold text-slate-500 flex items-center justify-between">
+                <span>สารบัญหน้า</span>
+                <span className="font-mono">{activeTab.numPages} หน้า</span>
+              </div>
+              {activeTab.thumbs.map((src, idx) => {
+                const pageNum = idx + 1;
+                const active = pageNum === activeTab.currentPage;
+                return (
+                  <button
+                    key={`${activeTab.id}-thumb-${pageNum}`}
+                    ref={(el) => {
+                      thumbButtonRefs.current[pageNum] = el;
+                    }}
+                    type="button"
+                    onClick={() => handleJumpPage(pageNum)}
+                    className={`w-full rounded-lg border-2 overflow-hidden bg-white transition-all cursor-pointer ${
                       active
-                        ? 'bg-orange-50 text-[#F05A3C] font-semibold border-orange-100'
-                        : 'text-slate-600 border-slate-100'
+                        ? 'border-[#F05A3C] ring-2 ring-orange-200'
+                        : 'border-slate-300 hover:border-slate-400'
                     }`}
                   >
-                    {pageNum}
-                  </div>
-                </button>
-              );
-            })}
-          </aside>
-        )}
-
-        {/* Left Edge Toggle Handle */}
-        <button
-          type="button"
-          onClick={() => setShowSidebar((v) => !v)}
-          title={showSidebar ? 'ย่อสารบัญหน้า' : 'แสดงสารบัญหน้า'}
-          aria-label={showSidebar ? 'ย่อสารบัญหน้า' : 'แสดงสารบัญหน้า'}
-          className="w-3.5 bg-[#e9ecef] hover:bg-[#dde1e6] border-r border-slate-300/90 flex items-center justify-center text-slate-600 hover:text-slate-900 shrink-0 transition-colors cursor-pointer"
-        >
-          {showSidebar ? (
-            <ChevronLeft className="w-3 h-3" />
-          ) : (
-            <ChevronRight className="w-3 h-3" />
-          )}
-        </button>
-
-        {/* Document Viewport */}
-        <div
-          ref={viewportRef}
-          onScroll={handleViewportScroll}
-          className="flex-1 overflow-auto bg-[#70757c] relative"
-        >
-          {activeTab.viewMode === 'single' ? (
-            <div
-              key={`${activeTab.id}-single`}
-              className="min-h-full min-w-full flex items-center justify-center p-3 sm:p-4"
-            >
-              <canvas
-                ref={singleCanvasRef}
-                className="bg-white shadow-[0_8px_28px_rgba(0,0,0,0.35)] block max-w-none"
-              />
-            </div>
-          ) : (
-            <div
-              key={`${activeTab.id}-scroll`}
-              className="min-h-full w-fit min-w-full flex flex-col items-center gap-4 py-4 px-4 mx-auto"
-            >
-              {Array.from({ length: activeTab.numPages }).map((_, idx) => {
-                const pageNum = idx + 1;
-                const rotated = getRotatedPageSize(activeTab, pageNum);
-                const cssW = Math.max(1, Math.round(rotated.width * effectiveZoom));
-                const cssH = Math.max(1, Math.round(rotated.height * effectiveZoom));
-
-                return (
-                  <div
-                    key={`${activeTab.id}-p-${pageNum}`}
-                    ref={(el) => {
-                      scrollWrapperRefs.current[pageNum] = el;
-                    }}
-                    className="flex flex-col items-center gap-1.5 shrink-0"
-                  >
+                    <img
+                      src={src}
+                      alt={`หน้า ${pageNum}`}
+                      className="w-full h-auto block bg-white"
+                    />
                     <div
-                      style={{ width: `${cssW}px`, height: `${cssH}px` }}
-                      className="bg-white shadow-[0_8px_24px_rgba(0,0,0,0.32)] flex items-center justify-center overflow-hidden"
+                      className={`py-1 text-center text-[11px] font-mono border-t ${
+                        active
+                          ? 'bg-orange-50 text-[#F05A3C] font-semibold border-orange-100'
+                          : 'text-slate-600 border-slate-100'
+                      }`}
                     >
-                      <canvas
-                        ref={(el) => {
-                          scrollCanvasRefs.current[pageNum] = el;
-                        }}
-                        className="bg-white block max-w-none"
-                      />
+                      {pageNum}
                     </div>
-                    <span className="text-[11px] font-mono text-slate-200/90">
-                      หน้า {pageNum} / {activeTab.numPages}
-                    </span>
-                  </div>
+                  </button>
                 );
               })}
-            </div>
+            </aside>
           )}
+
+          {/* Left Edge Toggle Handle */}
+          <button
+            type="button"
+            onClick={() => setShowSidebar((v) => !v)}
+            title={showSidebar ? 'ย่อสารบัญหน้า' : 'แสดงสารบัญหน้า'}
+            aria-label={showSidebar ? 'ย่อสารบัญหน้า' : 'แสดงสารบัญหน้า'}
+            className="w-3.5 bg-[#e9ecef] hover:bg-[#dde1e6] border-r border-slate-300/90 flex items-center justify-center text-slate-600 hover:text-slate-900 shrink-0 transition-colors cursor-pointer"
+          >
+            {showSidebar ? (
+              <ChevronLeft className="w-3 h-3" />
+            ) : (
+              <ChevronRight className="w-3 h-3" />
+            )}
+          </button>
+
+          {/* Document Viewport */}
+          <div
+            ref={viewportRef}
+            onScroll={handleViewportScroll}
+            className="flex-1 overflow-auto bg-[#70757c] relative"
+          >
+            {activeTab.viewMode === 'single' ? (
+              <div
+                key={`${activeTab.id}-single`}
+                className="min-h-full min-w-full flex items-center justify-center p-3 sm:p-4"
+              >
+                <canvas
+                  ref={singleCanvasRef}
+                  className="bg-white shadow-[0_8px_28px_rgba(0,0,0,0.35)] block max-w-none"
+                />
+              </div>
+            ) : (
+              <div
+                key={`${activeTab.id}-scroll`}
+                className="min-h-full w-fit min-w-full flex flex-col items-center gap-4 py-4 px-4 mx-auto"
+              >
+                {Array.from({ length: activeTab.numPages }).map((_, idx) => {
+                  const pageNum = idx + 1;
+                  const rotated = getRotatedPageSize(activeTab, pageNum);
+                  const cssW = Math.max(1, Math.round(rotated.width * effectiveZoom));
+                  const cssH = Math.max(1, Math.round(rotated.height * effectiveZoom));
+
+                  return (
+                    <div
+                      key={`${activeTab.id}-p-${pageNum}`}
+                      ref={(el) => {
+                        scrollWrapperRefs.current[pageNum] = el;
+                      }}
+                      className="flex flex-col items-center gap-1.5 shrink-0"
+                    >
+                      <div
+                        style={{ width: `${cssW}px`, height: `${cssH}px` }}
+                        className="bg-white shadow-[0_8px_24px_rgba(0,0,0,0.32)] flex items-center justify-center overflow-hidden"
+                      >
+                        <canvas
+                          ref={(el) => {
+                            scrollCanvasRefs.current[pageNum] = el;
+                          }}
+                          className="bg-white block max-w-none"
+                        />
+                      </div>
+                      <span className="text-[11px] font-mono text-slate-200/90">
+                        หน้า {pageNum} / {activeTab.numPages}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Embedded Tool Overlay (keeps all open reader tabs intact) */}
       {embeddedTool && embeddedToolDef && (
@@ -1531,7 +1827,7 @@ export function PdfReaderTool({
               forwardFile: (nextId, nextFile) => {
                 if (nextId === 'pdf-reader') {
                   setEmbeddedTool(null);
-                  void openFilesAsTabs([nextFile], { markDirty: true });
+                  void openFilesAsTabs([nextFile], { markDirty: true, isGenerated: true });
                 } else {
                   setEmbeddedTool({
                     toolId: nextId,
@@ -1631,15 +1927,16 @@ export function PdfReaderTool({
                   const target = pendingCloseConfirm;
                   setPendingCloseConfirm(null);
                   if (target.type === 'single') {
-                    const saved = await handleDownloadTab(target.tab);
+                    const saved = await handleSaveTab(target.tab);
                     if (saved) {
+                      setOrganizeMode(false);
                       performCloseTab(target.tab.id);
                     }
                   } else {
                     const savedIds = new Set<string>();
                     let allSaved = true;
                     for (const t of target.dirtyTabs) {
-                      const saved = await triggerDownload(t.bytes, t.file.name, 'application/pdf');
+                      const saved = await handleSaveTab(t);
                       if (!saved) {
                         allSaved = false;
                         break;
@@ -1652,6 +1949,7 @@ export function PdfReaderTool({
                       );
                     }
                     if (allSaved) {
+                      setOrganizeMode(false);
                       performCloseAllTabs();
                     }
                   }
@@ -1661,7 +1959,11 @@ export function PdfReaderTool({
                 <Download className="w-4 h-4" />
                 <span>
                   {pendingCloseConfirm.type === 'single'
-                    ? 'บันทึกและปิดแท็บ'
+                    ? pendingCloseConfirm.tab.isGenerated
+                      ? 'บันทึกเป็น (Save As) และปิดแท็บ'
+                      : !pendingCloseConfirm.tab.isGenerated && pendingCloseConfirm.tab.fileHandle
+                        ? 'บันทึกทับและปิดแท็บ'
+                        : 'บันทึกและปิดแท็บ'
                     : 'บันทึกทั้งหมดแล้วปิด'}
                 </span>
               </button>

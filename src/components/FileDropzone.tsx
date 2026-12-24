@@ -9,6 +9,7 @@ interface FileDropzoneProps {
   title?: string;
   subtitle?: string;
   onFilesSelected: (files: File[]) => void;
+  onBrowseClick?: () => boolean | Promise<boolean>;
   compact?: boolean;
 }
 
@@ -19,9 +20,11 @@ export function FileDropzone({
   title = 'ลากไฟล์มาวางที่นี่ หรือคลิกเพื่อเลือกไฟล์',
   subtitle = 'ประมวลผลบนเบราว์เซอร์ของคุณ 100% ไม่มีการอัปโหลดขึ้นเซิร์ฟเวอร์',
   onFilesSelected,
+  onBrowseClick,
   compact = false,
 }: FileDropzoneProps) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const isOpeningRef = useRef(false);
   const [isDragging, setIsDragging] = useState(false);
   const cat = CATEGORIES[category];
 
@@ -32,15 +35,58 @@ export function FileDropzone({
     if (inputRef.current) inputRef.current.value = '';
   };
 
+  const triggerBrowse = () => {
+    if (isOpeningRef.current) return;
+
+    if (!onBrowseClick) {
+      inputRef.current?.click();
+      return;
+    }
+
+    isOpeningRef.current = true;
+    let result: boolean | Promise<boolean>;
+    try {
+      result = onBrowseClick();
+    } catch {
+      isOpeningRef.current = false;
+      inputRef.current?.click();
+      return;
+    }
+
+    if (typeof result === 'boolean') {
+      isOpeningRef.current = false;
+      if (!result) {
+        inputRef.current?.click();
+      }
+      return;
+    }
+
+    void result
+      .then((handled) => {
+        if (!handled) {
+          inputRef.current?.click();
+        }
+      })
+      .catch(() => {
+        inputRef.current?.click();
+      })
+      .finally(() => {
+        isOpeningRef.current = false;
+      });
+  };
+
   return (
     <div
       role="button"
       tabIndex={0}
-      onClick={() => inputRef.current?.click()}
+      onClick={(e) => {
+        if (e.target === inputRef.current) return;
+        triggerBrowse();
+      }}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          inputRef.current?.click();
+          triggerBrowse();
         }
       }}
       onDragOver={(e) => {
@@ -70,6 +116,7 @@ export function FileDropzone({
         accept={accept}
         multiple={multiple}
         className="hidden"
+        onClick={(e) => e.stopPropagation()}
         onChange={(e) => handleFiles(e.target.files)}
       />
 

@@ -8,13 +8,10 @@ import { Dashboard } from './components/Dashboard';
 import { OfflineBanner } from './components/OfflineBanner';
 import { PdfReaderTool } from './components/tools/organize/PdfReaderTool';
 import { ToolRunner } from './components/ToolRunner';
+import { OpenedFileEntry, WritableFileHandle } from './utils/pdfCore';
 
 interface LaunchParams {
-  files?: ReadonlyArray<{
-    kind?: string;
-    name?: string;
-    getFile: () => Promise<File>;
-  }>;
+  files?: ReadonlyArray<WritableFileHandle>;
 }
 
 interface LaunchQueue {
@@ -31,7 +28,7 @@ export default function App() {
   const [activeToolId, setActiveToolId] = useState<ToolId | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<CategoryId | 'all'>('all');
   const [forwardedFile, setForwardedFile] = useState<File | null>(null);
-  const [forwardedFiles, setForwardedFiles] = useState<File[] | null>(null);
+  const [forwardedFileEntries, setForwardedFileEntries] = useState<OpenedFileEntry[] | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [unsavedReaderInfo, setUnsavedReaderInfo] = useState<{
     hasUnsaved: boolean;
@@ -53,19 +50,24 @@ export default function App() {
         if (!launchParams?.files || launchParams.files.length === 0) {
           return;
         }
-        const loaded = await Promise.all(launchParams.files.map((handle) => handle.getFile()));
-        const pdfFiles = loaded.filter(
-          (file) => file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'),
+        const loaded = await Promise.all(
+          launchParams.files.map(async (handle) => ({
+            file: await handle.getFile(),
+            handle,
+          })),
+        );
+        const pdfEntries = loaded.filter(
+          ({ file }) => file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'),
         );
 
-        if (pdfFiles.length === 0) {
+        if (pdfEntries.length === 0) {
           setLaunchError('ไม่สามารถเปิดไฟล์ได้ กรุณาเลือกไฟล์นามสกุล .pdf เท่านั้น');
           return;
         }
 
         setLaunchError(null);
         setForwardedFile(null);
-        setForwardedFiles(pdfFiles);
+        setForwardedFileEntries(pdfEntries);
         setActiveToolId('pdf-reader');
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } catch (err) {
@@ -88,7 +90,7 @@ export default function App() {
   const navigateCategory = (cat: CategoryId | 'all') => {
     guardLeaveReader(() => {
       setForwardedFile(null);
-      setForwardedFiles(null);
+      setForwardedFileEntries(null);
       setActiveToolId(null);
       setSelectedCategory(cat);
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -101,7 +103,7 @@ export default function App() {
     }
     guardLeaveReader(() => {
       setForwardedFile(initialFile ?? null);
-      setForwardedFiles(null);
+      setForwardedFileEntries(null);
       setActiveToolId(id);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
@@ -112,7 +114,7 @@ export default function App() {
     const goBack = () => {
       guardLeaveReader(() => {
         setForwardedFile(null);
-        setForwardedFiles(null);
+        setForwardedFileEntries(null);
         setActiveToolId(null);
       });
     };
@@ -123,7 +125,7 @@ export default function App() {
           tool={activeTool}
           onBack={goBack}
           initialFile={forwardedFile}
-          initialFiles={forwardedFiles}
+          initialFileEntries={forwardedFileEntries}
           onForwardFile={(targetId, file) => openTool(targetId, file)}
           onUnsavedChange={handleUnsavedReaderChange}
         />

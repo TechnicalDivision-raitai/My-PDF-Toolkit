@@ -336,12 +336,34 @@ export function stripExtension(filename: string): string {
   return filename.replace(/\.[^/.]+$/, '');
 }
 
+export interface WritableFileHandle {
+  kind?: string;
+  name?: string;
+  getFile: () => Promise<File>;
+  createWritable?: () => Promise<{
+    write: (data: Blob) => Promise<void>;
+    close: () => Promise<void>;
+  }>;
+  queryPermission?: (descriptor: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+  requestPermission?: (descriptor: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+}
+
+export interface OpenedFileEntry {
+  file: File;
+  handle?: WritableFileHandle;
+}
+
 interface SavePickerFileType {
   description?: string;
   accept: Record<string, string[]>;
 }
 
-interface SavePickerWindow {
+interface FilePickerWindow {
+  showOpenFilePicker?: (options?: {
+    multiple?: boolean;
+    excludeAcceptAllOption?: boolean;
+    types?: SavePickerFileType[];
+  }) => Promise<WritableFileHandle[]>;
   showSaveFilePicker?: (options?: {
     suggestedName?: string;
     excludeAcceptAllOption?: boolean;
@@ -352,6 +374,99 @@ interface SavePickerWindow {
       close: () => Promise<void>;
     }>;
   }>;
+}
+
+function isCrossOriginIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.self === window.top) return false;
+    void window.top?.location.href;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function canUseNativeFilePicker(): boolean {
+  if (typeof window === 'undefined') return false;
+  const pickerWin = window as FilePickerWindow;
+  return typeof pickerWin.showOpenFilePicker === 'function' && !isCrossOriginIframe();
+}
+
+/**
+ * Opens PDF file(s) using the File System Access API so the returned handles
+ * allow overwriting the original file directly later (Save without Save As).
+ * Returns:
+ *  - `OpenedFileEntry[]` when user selected files via native picker
+ *  - `[]` when user cancelled the picker
+ *  - `null` when API is unavailable/blocked (caller should fall back to <input type="file">)
+ */
+export async function openPdfFilesWithHandles(multiple = true): Promise<OpenedFileEntry[] | null> {
+  if (!canUseNativeFilePicker()) {
+    return null;
+  }
+  const pickerWin = window as FilePickerWindow;
+
+  try {
+    const handles = await pickerWin.showOpenFilePicker!({
+      multiple,
+      types: [{ description: 'เอกสาร PDF (*.pdf)', accept: { 'application/pdf': ['.pdf'] } }],
+    });
+    const entries: OpenedFileEntry[] = [];
+    for (const handle of handles) {
+      const file = await handle.getFile();
+      entries.push({ file, handle });
+    }
+    return entries;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return [];
+    }
+    return null;
+  }
+}
+
+/**
+ * Writes updated bytes directly back to an existing file handle (Save / overwrite in place).
+ * Returns:
+ *  - `'saved'` if overwritten successfully
+ *  - `'cancelled'` if user denied permission or aborted
+ *  - `'unsupported'` if the handle does not support direct writing
+ */
+export async function overwriteFileWithHandle(
+  handle: WritableFileHandle | undefined,
+  data: Uint8Array | Blob,
+  mimeType = 'application/pdf',
+): Promise<'saved' | 'cancelled' | 'unsupported'> {
+  if (!handle || typeof handle.createWritable !== 'function') {
+    return 'unsupported';
+  }
+
+  try {
+    if (typeof handle.queryPermission === 'function') {
+      const state = await handle.queryPermission({ mode: 'readwrite' });
+      if (state !== 'granted') {
+        if (typeof handle.requestPermission !== 'function') {
+          return 'unsupported';
+        }
+        const requested = await handle.requestPermission({ mode: 'readwrite' });
+        if (requested !== 'granted') {
+          return 'cancelled';
+        }
+      }
+    }
+
+    const blob = data instanceof Blob ? data : new Blob([data.slice().buffer], { type: mimeType });
+    const writable = await handle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    return 'saved';
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return 'cancelled';
+    }
+    return 'unsupported';
+  }
 }
 
 function getSaveFileTypes(filename: string, mimeType: string): SavePickerFileType[] {
@@ -398,8 +513,8 @@ export async function triggerDownload(
   const blob = data instanceof Blob ? data : new Blob([data.slice().buffer], { type: mimeType });
   const safeName = (filename || 'document.pdf').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
 
-  const pickerWin = (typeof window !== 'undefined' ? window : null) as SavePickerWindow | null;
-  if (pickerWin && typeof pickerWin.showSaveFilePicker === 'function') {
+  const pickerWin = (typeof window !== 'undefined' ? window : null) as FilePickerWindow | null;
+  if (pickerWin && typeof pickerWin.showSaveFilePicker === 'function' && !isCrossOriginIframe()) {
     const types = getSaveFileTypes(safeName, mimeType);
     try {
       const handle = await pickerWin.showSaveFilePicker({
