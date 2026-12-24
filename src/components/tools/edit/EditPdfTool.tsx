@@ -250,6 +250,21 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
   const pendingOcrAfterKeyRef = useRef(false);
   const [textPopover, setTextPopover] = useState<'color' | 'bg' | 'opacity' | null>(null);
   const textBarRef = useRef<HTMLDivElement>(null);
+  const editorHeaderRef = useRef<HTMLDivElement>(null);
+  const [editorHeaderHeight, setEditorHeaderHeight] = useState(96);
+
+  useEffect(() => {
+    const el = editorHeaderRef.current;
+    if (!el) return;
+    const updateHeight = () => {
+      setEditorHeaderHeight(el.getBoundingClientRect().height);
+    };
+    updateHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [file]);
 
   // Undo / Redo history stacks & refs (prevents stale closures in drag/keyboard handlers)
   const [undoStack, setUndoStack] = useState<EditorSnapshot[]>([]);
@@ -1808,8 +1823,15 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
         <div className="flex flex-col lg:flex-row gap-4 items-stretch">
           {/* Left & Center: Full-Width & Full-Length Interactive Canvas + Thumbnail Sidebar */}
           <div className="flex-1 min-w-0 w-full bg-white border border-slate-200 rounded-xl flex flex-col">
-            {/* Slim Editor Top Bar + Mode Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-50/90 border-b border-slate-200 rounded-t-xl">
+            {/* Sticky Editor Header (Mode Bar + Contextual Formatting Bars) */}
+            <div
+              ref={editorHeaderRef}
+              className={`sticky z-30 bg-white rounded-t-xl shadow-xs ${
+                isInsideReader ? 'top-0' : 'top-16'
+              }`}
+            >
+              {/* Slim Editor Top Bar + Mode Toolbar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-50 border-b border-slate-200 rounded-t-xl">
               <div className="flex items-center gap-2 min-w-0">
                 <button
                   type="button"
@@ -2800,14 +2822,18 @@ export function EditPdfTool({ tool, onBack, initialFile }: Props) {
               </div>
             )}
 
+            </div>
+
             {/* Editor Split Body: Left Thumbnails + Full-Length Stage + Sticky Controls */}
             <div className="relative flex flex-1 min-h-[75vh] bg-slate-200/75 rounded-b-xl">
               {/* Collapsible Left Thumbnail Strip */}
               {showThumbSidebar && (
                 <div
-                  className={`w-24 sm:w-28 shrink-0 bg-slate-100 border-r border-slate-200 rounded-bl-xl p-2 space-y-2.5 self-start sticky max-h-[calc(100vh-9rem)] overflow-y-auto ${
-                    isInsideReader ? 'top-2' : 'top-18'
-                  }`}
+                  className="w-24 sm:w-28 shrink-0 bg-slate-100 border-r border-slate-200 rounded-bl-xl p-2 space-y-2.5 self-start sticky z-10 overflow-y-auto"
+                  style={{
+                    top: `${(isInsideReader ? 0 : 64) + editorHeaderHeight}px`,
+                    maxHeight: `calc(100vh - ${(isInsideReader ? 0 : 64) + editorHeaderHeight + 16}px)`,
+                  }}
                 >
                   {Array.from({ length: numPages }, (_, i) => i + 1).map((pageNum) => {
                     const isActive = pageNum === currentPage;
